@@ -1,0 +1,14 @@
+-clients 1             clients=1           10 ops/s  errors=2  max gap 462 ms
+  write p50   15.98 ms  p95  138.06 ms  p99  206.27 ms  max  338.21 ms
+-clients 16            clients=16        1651 ops/s  errors=1045  max gap 1241 ms
+  write p50    0.48 ms  p95    1.98 ms  p99    2.71 ms  max 1243.06 ms
+-clients 64            clients=64           0 ops/s  errors=6435  max gap 0 ms
+  write p50    0.24 ms  p95    0.24 ms  p99    0.24 ms  max    0.24 ms
+-clients 256           clients=256          1 ops/s  errors=512  max gap 973 ms
+  write p50    1.84 ms  p95 1673.42 ms  p99 1673.42 ms  max 1674.28 ms
+-clients 64 -reads 95  clients=64         406 ops/s  errors=12236  max gap 999 ms
+  read  p50    0.10 ms  p95    0.35 ms  p99    0.66 ms  max    3.04 ms
+  write p50    0.12 ms  p95    0.50 ms  p99    0.90 ms  max 1207.52 ms
+-clients 64 -reads 50  clients=64           1 ops/s  errors=187  max gap 7 ms
+  read  p50    0.05 ms  p95    0.05 ms  p99    0.05 ms  max    0.05 ms
+  write p50    0.14 ms  p95    0.14 ms  p99    0.14 ms  max    0.60 ms

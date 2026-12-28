@@ -5,6 +5,7 @@
 #   scripts/bench.sh single     this tree, 1 node (cost of replication)
 #   scripts/bench.sh baseline   the original implementation (commit b609ec4)
 #   scripts/bench.sh failover   longest write outage when the leader is killed
+#   scripts/bench.sh recovery   restart time after kill -9, by amount of data
 #
 # Run one at a time on an otherwise idle machine. DUR sets seconds per workload.
 set -euo pipefail
@@ -13,6 +14,9 @@ MODE=${1:-new} DUR=${DUR:-5}
 W=$(mktemp -d)
 PIDS=()
 trap 'kill -9 "${PIDS[@]}" 2>/dev/null || true; rm -rf "$W"' EXIT
+for p in 7401 7402 7403 7501 7502 7503; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "port $p is in use; is another benchmark running?" >&2; exit 1; fi
+done
 go build -o "$W/" ./cmd/dkv ./cmd/dkv-bench
 R=(7401 7402 7403) H=(7501 7502 7503)
 EP="127.0.0.1:${H[0]},127.0.0.1:${H[1]},127.0.0.1:${H[2]}"
@@ -53,6 +57,19 @@ failover)
         "$W/dkv" -id $((L + 1)) -peers "$peers" -data "$W/n$L" 2>>"$W/log$L" & PIDS[L]=$!
         disown
         sleep 1
+    done
+    ;;
+recovery)
+    for keys in 20000 100000 250000; do
+        start_new 1
+        EP="127.0.0.1:${H[0]}"
+        bench -load -keys $keys -clients 1 -duration 100ms >/dev/null
+        kill -9 "${PIDS[0]}"; sleep .5
+        : >"$W/log0"
+        start_new 1
+        for i in $(seq 200); do grep -q recovered "$W/log0" && break; sleep .05; done
+        echo "$keys keys, $(du -sm "$W/n0" | cut -f1) MB on disk: $(grep -o 'took=[^ ]*' "$W/log0")"
+        kill -9 "${PIDS[0]}"; sleep .5; rm -rf "$W/n0"
     done
     ;;
 baseline)
