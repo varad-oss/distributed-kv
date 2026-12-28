@@ -1,0 +1,715 @@
+package raft
+
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+)
+
+// Role is a node's current role.
+type Role uint8
+
+const (
+	Follower Role = iota
+	PreCandidate
+	Candidate
+	Leader
+)
+
+func (r Role) String() string {
+	return [...]string{"follower", "pre-candidate", "candidate", "leader"}[r]
+}
+
+// ErrNotLeader is returned for requests only a leader can serve.
+var ErrNotLeader = errors.New("raft: not the leader")
+
+// Config configures a node. Time is measured in calls to Tick.
+type Config struct {
+	ID              uint64
+	Peers           []uint64 // all members, including ID
+	ElectionTicks   int      // minimum election timeout; actual is uniform in [n, 2n)
+	HeartbeatTicks  int
+	SnapshotTicks   int // give up waiting for a follower to install a snapshot
+	MaxAppendBytes  int
+	MaxInflightApps int
+	Seed            uint64
+
+	// Recovered state. Applied is the state machine's position; the log must
+	// contain or start at it.
+	Hard       HardState
+	Offset     uint64
+	OffsetTerm uint64
+	Entries    []Entry
+	Applied    uint64
+}
+
+type progressState uint8
+
+const (
+	probe     progressState = iota // find the match point, one append at a time
+	replicate                      // stream appends optimistically
+	snapshot                       // wait for a snapshot to be installed
+)
+
+// progress is the leader's view of one follower.
+type progress struct {
+	state     progressState
+	match     uint64
+	next      uint64
+	inflight  []uint64 // last index of each unacknowledged append
+	probeSent bool
+	snapIndex uint64
+	snapTicks int
+	active    bool   // heard from since the last quorum check
+	readSeq   uint64 // highest read round acknowledged
+}
+
+func (p *progress) toProbe(next uint64) {
+	p.state, p.next, p.inflight, p.probeSent = probe, max(next, p.match+1), nil, false
+}
+
+type pendingRead struct {
+	id    uint64
+	index uint64
+	seq   uint64
+}
+
+// Raft is one node's consensus state. It is not safe for concurrent use.
+type Raft struct {
+	cfg   Config
+	term  uint64
+	vote  uint64
+	role  Role
+	lead  uint64
+	log   raftLog
+	rng   *rand.Rand
+	votes map[uint64]bool
+
+	electionElapsed  int
+	heartbeatElapsed int
+	timeout          int
+
+	prs        map[uint64]*progress // leader only
+	order      []uint64             // other members, sorted, for determinism
+	transferee uint64
+
+	readSeq   uint64
+	readSent  uint64
+	heldReads []uint64      // waiting for the first commit of this term
+	reads     []pendingRead // waiting for a quorum to confirm leadership
+
+	saved    HardState // last returned by Ready
+	msgs     []Message // may be sent before persisting
+	after    []Message // must be sent after persisting
+	readyRds []ReadState
+	restored *SnapshotMeta
+}
+
+// SnapshotMeta is a position covered by a state machine snapshot.
+type SnapshotMeta struct{ Index, Term uint64 }
+
+// ReadState answers a ReadIndex call. If OK, a read is linearizable once the
+// state machine has applied Index; otherwise leadership was lost.
+type ReadState struct {
+	ID    uint64
+	Index uint64
+	OK    bool
+}
+
+// Ready is a batch of work for the caller, to be done in this order:
+//
+//  1. send Messages (they do not depend on anything unsaved);
+//  2. install Snapshot, if set;
+//  3. durably save Hard and Entries;
+//  4. send AfterSave;
+//  5. apply Committed;
+//  6. answer Reads;
+//  7. call Advance.
+type Ready struct {
+	Messages  []Message
+	Snapshot  *SnapshotMeta
+	Hard      HardState
+	SaveHard  bool
+	Entries   []Entry
+	AfterSave []Message
+	Committed []Entry
+	Reads     []ReadState
+}
+
+// New restores a node from persisted state.
+func New(cfg Config) (*Raft, error) {
+	if cfg.ID == 0 || !slices.Contains(cfg.Peers, cfg.ID) {
+		return nil, fmt.Errorf("raft: node %d is not a member of %v", cfg.ID, cfg.Peers)
+	}
+	if cfg.HeartbeatTicks <= 0 || cfg.ElectionTicks <= cfg.HeartbeatTicks {
+		return nil, errors.New("raft: election timeout must exceed the heartbeat interval")
+	}
+	r := &Raft{cfg: cfg, term: cfg.Hard.Term, vote: cfg.Hard.Vote, saved: cfg.Hard,
+		rng: rand.New(rand.NewPCG(cfg.Seed, cfg.ID))}
+	r.log = raftLog{offset: cfg.Offset, offsetTerm: cfg.OffsetTerm, entries: cfg.Entries}
+	if cfg.Applied < cfg.Offset || cfg.Applied > r.log.last() {
+		return nil, fmt.Errorf("raft: applied index %d outside log (%d, %d]", cfg.Applied, cfg.Offset, r.log.last())
+	}
+	r.log.stable, r.log.committed, r.log.applied = r.log.last(), cfg.Applied, cfg.Applied
+	for _, p := range cfg.Peers {
+		if p == 0 {
+			return nil, errors.New("raft: node IDs must be non-zero")
+		}
+		if p != cfg.ID {
+			r.order = append(r.order, p)
+		}
+	}
+	slices.Sort(r.order)
+	if len(slices.Compact(slices.Clone(r.order))) != len(cfg.Peers)-1 {
+		return nil, errors.New("raft: duplicate node ID")
+	}
+	r.resetTimeout()
+	return r, nil
+}
+
+func (r *Raft) quorum() int { return len(r.cfg.Peers)/2 + 1 }
+
+func (r *Raft) resetTimeout() {
+	r.electionElapsed = 0
+	r.timeout = r.cfg.ElectionTicks + r.rng.IntN(r.cfg.ElectionTicks)
+}
+
+// Status is a snapshot of observable state.
+type Status struct {
+	ID, Term, Leader                     uint64
+	Role                                 Role
+	Commit, Applied, LastIndex, FirstLog uint64
+	Match                                map[uint64]uint64 // leader only
+}
+
+// Status returns the current state.
+func (r *Raft) Status() Status {
+	s := Status{ID: r.cfg.ID, Term: r.term, Leader: r.lead, Role: r.role, Commit: r.log.committed,
+		Applied: r.log.applied, LastIndex: r.log.last(), FirstLog: r.log.offset + 1}
+	if r.role == Leader {
+		s.Match = map[uint64]uint64{r.cfg.ID: r.log.stable}
+		for id, p := range r.prs {
+			s.Match[id] = p.match
+		}
+	}
+	return s
+}
+
+// ---- role changes ----
+
+func (r *Raft) reset(term uint64) {
+	if term != r.term {
+		r.term, r.vote = term, 0
+	}
+	r.lead, r.votes, r.prs, r.transferee = 0, nil, nil, 0
+	r.heartbeatElapsed = 0
+	for _, id := range r.heldReads {
+		r.readyRds = append(r.readyRds, ReadState{ID: id})
+	}
+	for _, rd := range r.reads {
+		r.readyRds = append(r.readyRds, ReadState{ID: rd.id})
+	}
+	r.heldReads, r.reads = nil, nil
+	r.resetTimeout()
+}
+
+func (r *Raft) becomeFollower(term, lead uint64) {
+	r.reset(term)
+	r.role, r.lead = Follower, lead
+}
+
+// campaign starts a pre-election or a real one. The pre-vote round (Raft
+// thesis §9.6) asks whether an election could be won without disturbing
+// anyone's term, so a node returning from a partition cannot depose a healthy
+// leader.
+func (r *Raft) campaign(pre, force bool) {
+	term := r.term + 1
+	typ := MsgVote
+	if pre {
+		r.reset(r.term)
+		r.role, typ = PreCandidate, MsgPreVote
+	} else {
+		r.reset(term)
+		r.role, r.vote = Candidate, r.cfg.ID
+	}
+	r.votes = map[uint64]bool{r.cfg.ID: true}
+	if r.tally() {
+		return
+	}
+	for _, p := range r.order {
+		r.sendAfter(Message{Type: typ, To: p, Term: term, LogIndex: r.log.last(), LogTerm: r.log.lastTerm(), Force: force})
+	}
+}
+
+// tally acts on the votes so far and reports whether the round ended.
+func (r *Raft) tally() bool {
+	yes, no := 0, 0
+	for _, v := range r.votes {
+		if v {
+			yes++
+		} else {
+			no++
+		}
+	}
+	switch {
+	case yes >= r.quorum():
+		if r.role == PreCandidate {
+			r.campaign(false, false)
+		} else {
+			r.becomeLeader()
+		}
+		return true
+	case no >= r.quorum():
+		r.becomeFollower(r.term, 0)
+		return true
+	}
+	return false
+}
+
+func (r *Raft) becomeLeader() {
+	r.reset(r.term)
+	r.role, r.lead = Leader, r.cfg.ID
+	r.prs = make(map[uint64]*progress, len(r.order))
+	for _, p := range r.order {
+		r.prs[p] = &progress{next: r.log.last() + 1, active: true}
+	}
+	r.readSent = r.readSeq
+	// Entries from earlier terms commit only once an entry of this term does
+	// (§5.4.2); the no-op makes that happen without waiting for a client.
+	r.appendEntry(nil)
+}
+
+func (r *Raft) appendEntry(data []byte) uint64 {
+	i := r.log.last() + 1
+	r.log.truncateAndAppend([]Entry{{Index: i, Term: r.term, Data: data}})
+	return i
+}
+
+// ---- inputs ----
+
+// Tick advances logical time by one unit.
+func (r *Raft) Tick() {
+	r.electionElapsed++
+	if r.role != Leader {
+		if r.electionElapsed >= r.timeout {
+			r.campaign(true, false)
+		}
+		return
+	}
+	for _, p := range r.order {
+		if pr := r.prs[p]; pr.state == snapshot {
+			if pr.snapTicks++; pr.snapTicks > r.cfg.SnapshotTicks {
+				pr.toProbe(pr.match + 1)
+			}
+		}
+	}
+	if r.electionElapsed >= r.cfg.ElectionTicks {
+		// Check quorum: a leader that cannot reach a majority steps down, so
+		// clients stop waiting on it and learn to look elsewhere.
+		r.electionElapsed, r.transferee = 0, 0
+		n := 1
+		for _, pr := range r.prs {
+			if pr.active {
+				n++
+			}
+			pr.active = false
+		}
+		if n < r.quorum() {
+			r.becomeFollower(r.term, 0)
+			return
+		}
+	}
+	if r.heartbeatElapsed++; r.heartbeatElapsed >= r.cfg.HeartbeatTicks {
+		r.heartbeatElapsed = 0
+		r.broadcastHeartbeat()
+	}
+}
+
+// Propose appends a command to the log if this node is leader. The command is
+// committed only when an entry with the returned index and term is applied.
+func (r *Raft) Propose(data []byte) (index, term uint64, err error) {
+	if r.role != Leader || r.transferee != 0 {
+		return 0, 0, ErrNotLeader
+	}
+	return r.appendEntry(data), r.term, nil
+}
+
+// ReadIndex asks for a linearizable read point (Raft thesis §6.4). The answer
+// arrives in Ready.Reads with the same id. Requests made between two calls to
+// Ready share one round of heartbeats.
+func (r *Raft) ReadIndex(id uint64) error {
+	if r.role != Leader {
+		return ErrNotLeader
+	}
+	if t, _ := r.log.term(r.log.committed); t != r.term {
+		// Until an entry of this term commits, the commit index may lag
+		// writes acknowledged by the previous leader.
+		r.heldReads = append(r.heldReads, id)
+		return nil
+	}
+	r.addRead(id)
+	return nil
+}
+
+func (r *Raft) addRead(id uint64) {
+	if r.readSeq == r.readSent {
+		r.readSeq++
+	}
+	r.reads = append(r.reads, pendingRead{id: id, index: r.log.committed, seq: r.readSeq})
+}
+
+// TransferLeadership asks a caught-up peer to take over. It is best effort and
+// is abandoned after an election timeout.
+func (r *Raft) TransferLeadership() {
+	if r.role != Leader || r.transferee != 0 {
+		return
+	}
+	var best uint64
+	for _, p := range r.order {
+		if pr := r.prs[p]; pr.active && (best == 0 || pr.match > r.prs[best].match) {
+			best = p
+		}
+	}
+	if best != 0 {
+		r.transferee, r.electionElapsed = best, 0
+		r.maybeFinishTransfer(best)
+	}
+}
+
+func (r *Raft) maybeFinishTransfer(from uint64) {
+	if r.transferee == from && r.prs[from].match == r.log.last() {
+		r.sendAfter(Message{Type: MsgTimeoutNow, To: from, Term: r.term})
+	}
+}
+
+// Step handles a message from a peer.
+func (r *Raft) Step(m Message) {
+	if m.To != r.cfg.ID || !slices.Contains(r.order, m.From) {
+		return
+	}
+	switch {
+	case m.Term > r.term:
+		isVote := m.Type == MsgVote || m.Type == MsgPreVote
+		if isVote && !m.Force && r.lead != 0 && r.electionElapsed < r.cfg.ElectionTicks {
+			return // the current leader is alive as far as we know
+		}
+		if m.Type == MsgPreVote || (m.Type == MsgPreVoteResp && !m.Reject) {
+			break // these carry a hypothetical term
+		}
+		var lead uint64
+		if m.Type == MsgApp || m.Type == MsgHeartbeat || m.Type == MsgSnap {
+			lead = m.From
+		}
+		r.becomeFollower(m.Term, lead)
+	case m.Term < r.term:
+		switch m.Type {
+		case MsgApp, MsgHeartbeat, MsgSnap:
+			// Tell a stale leader about the newer term.
+			r.sendAfter(Message{Type: MsgAppResp, To: m.From, Term: r.term, Reject: true})
+		case MsgPreVote:
+			r.sendAfter(Message{Type: MsgPreVoteResp, To: m.From, Term: r.term, Reject: true})
+		}
+		return
+	}
+
+	switch m.Type {
+	case MsgPreVote:
+		grant := m.Term > r.term && r.log.upToDate(m.LogIndex, m.LogTerm)
+		resp := Message{Type: MsgPreVoteResp, To: m.From, Term: r.term, Reject: true}
+		if grant {
+			resp.Term, resp.Reject = m.Term, false
+		}
+		r.sendAfter(resp)
+	case MsgVote:
+		free := r.vote == m.From || (r.vote == 0 && r.lead == 0)
+		grant := free && r.log.upToDate(m.LogIndex, m.LogTerm)
+		if grant {
+			r.vote = m.From
+			r.electionElapsed = 0
+		}
+		r.sendAfter(Message{Type: MsgVoteResp, To: m.From, Term: r.term, Reject: !grant})
+	case MsgPreVoteResp:
+		if r.role == PreCandidate && (m.Reject || m.Term == r.term+1) {
+			r.votes[m.From] = !m.Reject
+			r.tally()
+		}
+	case MsgVoteResp:
+		if r.role == Candidate {
+			r.votes[m.From] = !m.Reject
+			r.tally()
+		}
+	case MsgApp, MsgHeartbeat, MsgSnap:
+		if r.role == Leader {
+			panic(fmt.Sprintf("raft: two leaders in term %d: %d and %d", r.term, r.cfg.ID, m.From))
+		}
+		if r.role != Follower {
+			r.becomeFollower(r.term, m.From)
+		}
+		r.lead, r.electionElapsed = m.From, 0
+		switch m.Type {
+		case MsgApp:
+			r.handleAppend(m)
+		case MsgHeartbeat:
+			r.log.commitTo(min(m.Commit, r.log.last()))
+			r.sendAfter(Message{Type: MsgHeartbeatResp, To: m.From, Term: r.term, ReadSeq: m.ReadSeq})
+		case MsgSnap:
+			r.handleSnapshot(m)
+		}
+	case MsgAppResp:
+		if r.role == Leader {
+			r.handleAppendResp(m)
+		}
+	case MsgHeartbeatResp:
+		if r.role == Leader {
+			r.handleHeartbeatResp(m)
+		}
+	case MsgTimeoutNow:
+		if r.role == Follower {
+			r.campaign(false, true)
+		}
+	}
+}
+
+// ---- follower ----
+
+func (r *Raft) handleAppend(m Message) {
+	resp := Message{Type: MsgAppResp, To: m.From, Term: r.term}
+	if m.LogIndex < r.log.committed {
+		// Everything committed matches the leader by definition.
+		resp.LogIndex = r.log.committed
+		r.sendAfter(resp)
+		return
+	}
+	if !r.log.matches(m.LogIndex, m.LogTerm) {
+		resp.Reject, resp.Rejected = true, m.LogIndex
+		resp.LogIndex, resp.LogTerm = r.log.lastWithTermAtMost(m.LogIndex, m.LogTerm)
+		r.sendAfter(resp)
+		return
+	}
+	// Skip entries already present. Truncating only on a real conflict matters:
+	// a delayed, shorter append must not erase entries already acknowledged.
+	for i, e := range m.Entries {
+		if !r.log.matches(e.Index, e.Term) {
+			r.log.truncateAndAppend(m.Entries[i:])
+			break
+		}
+	}
+	lastNew := m.LogIndex + uint64(len(m.Entries))
+	r.log.commitTo(min(m.Commit, lastNew))
+	resp.LogIndex = lastNew
+	r.sendAfter(resp)
+}
+
+func (r *Raft) handleSnapshot(m Message) {
+	resp := Message{Type: MsgAppResp, To: m.From, Term: r.term}
+	switch {
+	case m.LogIndex <= r.log.committed:
+	case r.log.matches(m.LogIndex, m.LogTerm):
+		r.log.commitTo(m.LogIndex) // already have these entries
+	default:
+		r.log.restore(m.LogIndex, m.LogTerm)
+		r.restored = &SnapshotMeta{m.LogIndex, m.LogTerm}
+	}
+	resp.LogIndex = r.log.committed
+	r.sendAfter(resp)
+}
+
+// ---- leader ----
+
+func (r *Raft) handleAppendResp(m Message) {
+	pr := r.prs[m.From]
+	pr.active = true
+	if m.Reject {
+		if m.Rejected <= pr.match || (pr.state == probe && m.Rejected != pr.next-1) || pr.state == snapshot {
+			return // answers an append we have moved on from
+		}
+		next, _ := r.log.lastWithTermAtMost(m.LogIndex, m.LogTerm)
+		if m.LogIndex < r.log.offset {
+			next = m.LogIndex // compacted here: a snapshot will be needed
+		}
+		pr.toProbe(min(next+1, m.Rejected))
+		return
+	}
+	advanced := m.LogIndex > pr.match
+	pr.match = max(pr.match, m.LogIndex)
+	pr.next = max(pr.next, pr.match+1)
+	switch pr.state {
+	case probe:
+		if advanced || pr.probeSent {
+			pr.state, pr.probeSent, pr.next = replicate, false, pr.match+1
+		}
+	case replicate:
+		i := 0
+		for i < len(pr.inflight) && pr.inflight[i] <= m.LogIndex {
+			i++
+		}
+		pr.inflight = pr.inflight[i:]
+	case snapshot:
+		if pr.match >= pr.snapIndex {
+			pr.toProbe(pr.match + 1)
+			pr.state = replicate
+		}
+	}
+	if advanced {
+		r.maybeCommit()
+		r.maybeFinishTransfer(m.From)
+	}
+}
+
+func (r *Raft) handleHeartbeatResp(m Message) {
+	pr := r.prs[m.From]
+	pr.active, pr.probeSent = true, false
+	pr.readSeq = max(pr.readSeq, m.ReadSeq)
+	if pr.state == replicate && pr.match < r.log.last() {
+		// Something may have been lost. If the window is full open it by one,
+		// then send whatever is next, even if empty: a follower with a gap
+		// rejects it, which restarts probing.
+		if len(pr.inflight) >= r.cfg.MaxInflightApps {
+			pr.inflight = pr.inflight[1:]
+		}
+		r.sendAppend(m.From, true)
+	}
+	r.releaseReads()
+}
+
+// quorumValue returns the highest value reached by a majority, where mine is
+// this node's value and f gives the others'.
+func (r *Raft) quorumValue(mine uint64, f func(*progress) uint64) uint64 {
+	vals := append(make([]uint64, 0, len(r.cfg.Peers)), mine)
+	for _, pr := range r.prs {
+		vals = append(vals, f(pr))
+	}
+	slices.Sort(vals)
+	return vals[len(vals)-r.quorum()]
+}
+
+func (r *Raft) maybeCommit() {
+	i := r.quorumValue(r.log.stable, func(p *progress) uint64 { return p.match })
+	// Only entries of the current term commit by counting replicas (§5.4.2,
+	// Figure 8); earlier ones commit along with them.
+	if t, ok := r.log.term(i); !ok || t != r.term || !r.log.commitTo(i) {
+		return
+	}
+	for _, id := range r.heldReads {
+		r.addRead(id)
+	}
+	r.heldReads = nil
+}
+
+func (r *Raft) releaseReads() {
+	confirmed := r.quorumValue(r.readSent, func(p *progress) uint64 { return p.readSeq })
+	i := 0
+	for ; i < len(r.reads) && r.reads[i].seq <= confirmed; i++ {
+		r.readyRds = append(r.readyRds, ReadState{ID: r.reads[i].id, Index: r.reads[i].index, OK: true})
+	}
+	r.reads = r.reads[i:]
+}
+
+func (r *Raft) broadcastHeartbeat() {
+	r.readSent = r.readSeq
+	for _, p := range r.order {
+		// Never tell a follower to commit past what it is known to hold.
+		r.send(Message{Type: MsgHeartbeat, To: p, Term: r.term, Commit: min(r.log.committed, r.prs[p].match), ReadSeq: r.readSeq})
+	}
+}
+
+// sendAppend sends the next entries, or a snapshot if they are gone. It
+// reports whether more could be sent.
+func (r *Raft) sendAppend(to uint64, allowEmpty bool) bool {
+	pr := r.prs[to]
+	switch pr.state {
+	case snapshot:
+		return false
+	case probe:
+		if pr.probeSent {
+			return false
+		}
+	case replicate:
+		if len(pr.inflight) >= r.cfg.MaxInflightApps {
+			return false
+		}
+	}
+	prev := pr.next - 1
+	prevTerm, ok := r.log.term(prev)
+	if !ok {
+		pr.state, pr.snapIndex, pr.snapTicks = snapshot, r.log.applied, 0
+		t, _ := r.log.term(r.log.applied)
+		r.send(Message{Type: MsgSnap, To: to, Term: r.term, LogIndex: r.log.applied, LogTerm: t})
+		return false
+	}
+	es := r.log.limited(prev, r.log.last(), r.cfg.MaxAppendBytes)
+	if len(es) == 0 && !allowEmpty && pr.state == replicate {
+		return false
+	}
+	r.send(Message{Type: MsgApp, To: to, Term: r.term, LogIndex: prev, LogTerm: prevTerm, Commit: r.log.committed, Entries: es})
+	if pr.state == probe {
+		pr.probeSent = true
+		return false
+	}
+	if len(es) > 0 {
+		pr.next = es[len(es)-1].Index + 1
+		pr.inflight = append(pr.inflight, pr.next-1)
+	}
+	return pr.next <= r.log.last()
+}
+
+// ReportSnapshot tells the leader how sending a snapshot went. On success the
+// follower's own acknowledgement resumes replication.
+func (r *Raft) ReportSnapshot(to uint64, ok bool) {
+	if r.role == Leader && !ok {
+		if pr := r.prs[to]; pr != nil && pr.state == snapshot {
+			pr.toProbe(pr.match + 1)
+			pr.probeSent = true // wait for a heartbeat before retrying
+		}
+	}
+}
+
+// ---- outputs ----
+
+func (r *Raft) send(m Message)      { m.From = r.cfg.ID; r.msgs = append(r.msgs, m) }
+func (r *Raft) sendAfter(m Message) { m.From = r.cfg.ID; r.after = append(r.after, m) }
+
+// Ready collects outstanding work. It returns false if there is none.
+func (r *Raft) Ready() (Ready, bool) {
+	if r.role == Leader {
+		if r.readSeq > r.readSent {
+			r.broadcastHeartbeat()
+			r.releaseReads() // immediately true in a single-node cluster
+		}
+		// Appends are generated here, not in Propose, so that all proposals
+		// since the last Ready travel together.
+		for _, p := range r.order {
+			for r.sendAppend(p, false) {
+			}
+		}
+	}
+	hs := HardState{r.term, r.vote}
+	rd := Ready{Messages: r.msgs, AfterSave: r.after, Snapshot: r.restored, Reads: r.readyRds,
+		Hard: hs, SaveHard: hs != r.saved,
+		Entries:   r.log.slice(r.log.stable, r.log.last()),
+		Committed: r.log.slice(r.log.applied, r.log.committed)}
+	r.msgs, r.after, r.restored, r.readyRds = nil, nil, nil, nil
+	return rd, len(rd.Messages)+len(rd.AfterSave)+len(rd.Entries)+len(rd.Committed)+len(rd.Reads) > 0 || rd.SaveHard || rd.Snapshot != nil
+}
+
+// Advance records that the last Ready has been fully handled.
+func (r *Raft) Advance(rd Ready) {
+	r.saved = rd.Hard
+	if n := len(rd.Committed); n > 0 {
+		r.log.applied = rd.Committed[n-1].Index
+	}
+	if n := len(rd.Entries); n > 0 {
+		r.log.stable = rd.Entries[n-1].Index
+		if r.role == Leader {
+			r.maybeCommit()
+		}
+	}
+}
+
+// Compact drops log entries up to index, which must already be applied and
+// durable in the state machine.
+func (r *Raft) Compact(index uint64) SnapshotMeta {
+	r.log.compact(index)
+	return SnapshotMeta{r.log.offset, r.log.offsetTerm}
+}
