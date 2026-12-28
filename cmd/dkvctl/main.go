@@ -23,6 +23,7 @@ const usage = `usage: dkvctl [-endpoints host:port,...] [-timeout 10s] command
   del KEY
   scan [PREFIX]
   status
+  ready                exit 0 if every endpoint knows a leader
 `
 
 func main() {
@@ -94,6 +95,19 @@ func run(ctx context.Context, endpoints, args []string) error {
 				after = it.Key
 			}
 			more = m
+		}
+		return nil
+	case len(args) == 1 && args[0] == "ready":
+		h := http.Client{Timeout: 2 * time.Second}
+		for _, e := range endpoints {
+			resp, err := h.Get("http://" + e + "/readyz")
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("%s: not ready", e)
+			}
 		}
 		return nil
 	case len(args) == 1 && args[0] == "status":

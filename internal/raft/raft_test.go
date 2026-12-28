@@ -370,6 +370,32 @@ func TestDelayedAppendDoesNotTruncate(t *testing.T) {
 	}
 }
 
+// Election restriction (§5.4.1): a voter refuses candidates whose log is behind
+// its own, comparing the last term first and then the length.
+func TestVoteRequiresUpToDateLog(t *testing.T) {
+	for _, tc := range []struct {
+		index, term uint64
+		grant       bool
+	}{
+		{3, 2, true},  // identical
+		{4, 2, true},  // longer
+		{1, 3, true},  // shorter, but a later term
+		{2, 2, false}, // shorter
+		{9, 1, false}, // longer, but an earlier term
+	} {
+		r := newCluster(t, 3, 1).n[1]
+		r.Step(Message{Type: MsgApp, From: 2, To: 1, Term: 2, Entries: []Entry{{1, 1, nil}, {2, 2, nil}, {3, 2, nil}}})
+		rd, _ := r.Ready()
+		r.Saved(rd.Save)
+		r.Step(Message{Type: MsgVote, From: 3, To: 1, Term: 5, LogIndex: tc.index, LogTerm: tc.term, Force: true})
+		rd, _ = r.Ready()
+		msgs := append(rd.Messages, r.Saved(rd.Save)...)
+		if len(msgs) != 1 || msgs[0].Type != MsgVoteResp || msgs[0].Reject == tc.grant {
+			t.Errorf("candidate at (%d, term %d): want grant=%v, got %+v", tc.index, tc.term, tc.grant, msgs)
+		}
+	}
+}
+
 // While a save is in progress the log it came from can be overwritten. Its
 // completion must not mark the replacement entries durable.
 func TestSaveOvertakenByConflict(t *testing.T) {

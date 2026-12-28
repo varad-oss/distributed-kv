@@ -1,0 +1,10 @@
+kill -9 leader #1      clients=8          474 ops/s  errors=1608  max gap 518 ms
+  write p50   14.99 ms  p95   19.16 ms  p99   21.96 ms  max   33.49 ms
+kill -9 leader #2      clients=8          416 ops/s  errors=2808  max gap 903 ms
+  write p50   15.18 ms  p95   20.09 ms  p99   22.90 ms  max   24.35 ms
+kill -9 leader #3      clients=8          408 ops/s  errors=2222  max gap 723 ms
+  write p50   16.08 ms  p95   19.83 ms  p99   20.52 ms  max   26.06 ms
+kill -9 leader #4      clients=8          411 ops/s  errors=2461  max gap 789 ms
+  write p50   16.00 ms  p95   20.06 ms  p99   20.21 ms  max   20.47 ms
+kill -9 leader #5      clients=8          435 ops/s  errors=2271  max gap 723 ms
+  write p50   15.94 ms  p95   19.23 ms  p99   20.97 ms  max   22.99 ms

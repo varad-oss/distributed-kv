@@ -20,6 +20,8 @@ import (
 	"time"
 )
 
+const loaders = 256 // workers for -load
+
 type result struct {
 	Name       string  `json:"name"`
 	Clients    int     `json:"clients"`
@@ -50,6 +52,9 @@ type target struct {
 	legacy    bool // the original implementation's API
 	leader    atomic.Pointer[string]
 	http      *http.Client
+
+	mu     sync.Mutex // one leader lookup at a time
+	lookup time.Time
 }
 
 func (t *target) url(key string) string {
@@ -60,12 +65,22 @@ func (t *target) url(key string) string {
 	return "http://" + *t.leader.Load() + path + key
 }
 
+// refind looks the leader up again, for all clients at once and not too often.
+func (t *target) refind() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if time.Since(t.lookup) > 10*time.Millisecond {
+		t.find()
+		t.lookup = time.Now()
+	}
+}
+
 func (t *target) find() bool {
 	path, want := "/v1/status", `"role":"leader"`
 	if t.legacy {
 		path, want = "/cluster/status", `"state":"Leader"`
 	}
-	c := http.Client{Timeout: 300 * time.Millisecond}
+	c := http.Client{Transport: t.http.Transport, Timeout: 300 * time.Millisecond}
 	for _, e := range t.endpoints {
 		resp, err := c.Get("http://" + e + path)
 		if err != nil {
@@ -105,7 +120,9 @@ func main() {
 	asJSON := flag.Bool("json", false, "print one JSON object")
 	flag.Parse()
 
-	tr := &http.Transport{MaxIdleConnsPerHost: *clients, MaxConnsPerHost: 0, DisableCompression: true}
+	// Pool enough connections for every worker. Too few, and each request opens a
+	// new one until the machine runs out of ports.
+	tr := &http.Transport{MaxIdleConnsPerHost: max(*clients, loaders) + 8, DisableCompression: true}
 	t := &target{endpoints: strings.Split(*endpoints, ","), legacy: *legacy, http: &http.Client{Transport: tr, Timeout: 5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	for i := 0; !t.find(); i++ {
@@ -121,14 +138,14 @@ func main() {
 	if *load {
 		var next atomic.Int64
 		var wg sync.WaitGroup
-		for range 256 {
+		for range loaders {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for i := int(next.Add(1)) - 1; i < *keys; i = int(next.Add(1)) - 1 {
 					for !t.do("PUT", key(i), val) {
 						time.Sleep(10 * time.Millisecond)
-						t.find()
+						t.refind()
 					}
 				}
 			}()
@@ -164,7 +181,7 @@ func main() {
 				if !ok {
 					errs.Add(1)
 					time.Sleep(2 * time.Millisecond)
-					t.find()
+					t.refind()
 					continue
 				}
 				if prev := lastOK.Swap(t1.UnixNano()); prev != 0 {

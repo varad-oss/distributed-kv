@@ -1,0 +1,46 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: false }
+      - run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      - run: go build ./...
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: unit, run: "go test -race ./internal/kv ./internal/lincheck ./internal/lsm ./internal/raft ./internal/replica ./internal/wal" }
+          - { name: simulation, run: "go test ./internal/sim -seeds 1000 -v" }
+          - { name: simulation-race, run: "go test -race ./internal/sim -seeds 50" }
+          - { name: cluster, run: "go test -race ./test -v" }
+          - { name: mutation, run: "go run ./scripts/mutate -p 2" }
+          - { name: docker, run: "scripts/docker-smoke.sh" }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: false }
+      - run: ${{ matrix.run }}
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: false }
+      - run: |
+          go test ./internal/lsm  -run '^$' -fuzz FuzzBlock -fuzztime 20s
+          go test ./internal/lsm  -run '^$' -fuzz FuzzStage -fuzztime 20s
+          go test ./internal/wal  -run '^$' -fuzz FuzzOpen -fuzztime 20s
+          go test ./internal/raft -run '^$' -fuzz FuzzDecodeMessage -fuzztime 20s
+          go test ./internal/kv   -run '^$' -fuzz FuzzDecode -fuzztime 20s
