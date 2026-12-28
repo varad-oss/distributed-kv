@@ -57,12 +57,12 @@ type target struct {
 	lookup time.Time
 }
 
-func (t *target) url(key string) string {
+func (t *target) url(host, key string) string {
 	path := "/v1/kv/"
 	if t.legacy {
 		path = "/kv/"
 	}
-	return "http://" + *t.leader.Load() + path + key
+	return "http://" + host + path + key
 }
 
 // refind looks the leader up again, for all clients at once and not too often.
@@ -96,8 +96,11 @@ func (t *target) find() bool {
 	return false
 }
 
-func (t *target) do(method, key string, body []byte) bool {
-	req, _ := http.NewRequest(method, t.url(key), bytes.NewReader(body))
+func (t *target) do(host, method, key string, body []byte) bool {
+	if host == "" {
+		host = *t.leader.Load()
+	}
+	req, _ := http.NewRequest(method, t.url(host, key), bytes.NewReader(body))
 	resp, err := t.http.Do(req)
 	if err != nil {
 		return false
@@ -116,6 +119,7 @@ func main() {
 	keys := flag.Int("keys", 100_000, "key space; keys are chosen uniformly")
 	size := flag.Int("value", 128, "value size in bytes")
 	dur := flag.Duration("duration", 5*time.Second, "measured time, after a one second warm-up")
+	spread := flag.Bool("spread", false, "send reads to all nodes instead of the leader")
 	load := flag.Bool("load", false, "write every key once first")
 	asJSON := flag.Bool("json", false, "print one JSON object")
 	flag.Parse()
@@ -143,7 +147,7 @@ func main() {
 			go func() {
 				defer wg.Done()
 				for i := int(next.Add(1)) - 1; i < *keys; i = int(next.Add(1)) - 1 {
-					for !t.do("PUT", key(i), val) {
+					for !t.do("", "PUT", key(i), val) {
 						time.Sleep(10 * time.Millisecond)
 						t.refind()
 					}
@@ -165,15 +169,18 @@ func main() {
 			rng := rand.New(rand.NewPCG(uint64(c), 1))
 			for {
 				k, read := key(rng.IntN(*keys)), rng.IntN(100) < *readPct
-				method, body := "PUT", val
+				host, method, body := "", "PUT", val
 				if read {
 					method, body = "GET", nil
+					if *spread {
+						host = t.endpoints[c%len(t.endpoints)]
+					}
 				}
 				t0 := time.Now()
 				if t0.After(end) {
 					return
 				}
-				ok := t.do(method, k, body)
+				ok := t.do(host, method, k, body)
 				t1 := time.Now()
 				if t0.Before(start) {
 					continue

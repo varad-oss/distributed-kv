@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: unit, run: "go test -race ./internal/kv ./internal/lincheck ./internal/lsm ./internal/raft ./internal/replica ./internal/wal" }
+          - { name: unit, run: "go test -race ./internal/certs ./internal/kv ./internal/lincheck ./internal/lsm ./internal/raft ./internal/replica ./internal/wal" }
           - { name: simulation, run: "go test ./internal/sim -seeds 1000 -v" }
           - { name: simulation-race, run: "go test -race ./internal/sim -seeds 50" }
           - { name: cluster, run: "go test -race ./test -v" }

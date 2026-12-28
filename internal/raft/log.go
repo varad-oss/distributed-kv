@@ -12,6 +12,14 @@ type raftLog struct {
 	stable     uint64 // last index known durable on this node
 	committed  uint64
 	applied    uint64
+	bytes      int // memory held by entries
+}
+
+func size(es []Entry) (n int) {
+	for i := range es {
+		n += len(es[i].Data) + 40
+	}
+	return n
 }
 
 func (l *raftLog) last() uint64 { return l.offset + uint64(len(l.entries)) }
@@ -68,8 +76,10 @@ func (l *raftLog) truncateAndAppend(entries []Entry) {
 		kept := l.entries[:at-l.offset]
 		l.entries = append(make([]Entry, 0, len(kept)+len(entries)), kept...)
 		l.stable = min(l.stable, at)
+		l.bytes = size(l.entries)
 	}
 	l.entries = append(l.entries, entries...)
+	l.bytes += size(entries)
 }
 
 func (l *raftLog) commitTo(i uint64) bool {
@@ -112,7 +122,16 @@ func (l *raftLog) compact(i uint64) {
 	}
 	// Copy so the compacted prefix can be collected.
 	l.entries = append([]Entry(nil), l.entries[i-l.offset:]...)
-	l.offset, l.offsetTerm = i, t
+	l.offset, l.offsetTerm, l.bytes = i, t, size(l.entries)
+}
+
+// tail returns the lowest index after which at most limit bytes of entries lie.
+func (l *raftLog) tail(limit int) uint64 {
+	i, left := 0, l.bytes
+	for ; i < len(l.entries) && left > limit; i++ {
+		left -= size(l.entries[i : i+1])
+	}
+	return l.offset + uint64(i)
 }
 
 func (l *raftLog) restore(index, term uint64) {

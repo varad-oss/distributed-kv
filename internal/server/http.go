@@ -33,32 +33,42 @@ const (
 	maxScanLimit = 1000
 )
 
+// Options configures a Server.
+type Options struct {
+	Timeout  time.Duration
+	Registry *metrics.Registry
+	Log      *slog.Logger
+	TLS      bool    // redirect to https
+	Tokens   *Tokens // nil allows everyone everything
+}
+
 // Server handles client requests for one node.
 type Server struct {
+	Options
 	node     *replica.Node
-	leaders  map[uint64]string // node ID -> client-facing host:port
-	timeout  time.Duration
 	log      *slog.Logger
-	reg      *metrics.Registry
 	latency  map[string]*metrics.Histogram
 	statuses map[string]*metrics.Counter
 	mux      *http.ServeMux
 }
 
-// New returns a handler. addrs maps node IDs to the addresses clients should
-// be redirected to.
-func New(node *replica.Node, addrs map[uint64]string, timeout time.Duration, reg *metrics.Registry, log *slog.Logger) *Server {
-	s := &Server{node: node, leaders: addrs, timeout: timeout, log: log, reg: reg, latency: map[string]*metrics.Histogram{}, mux: http.NewServeMux()}
+// New returns a handler.
+func New(node *replica.Node, o Options) *Server {
+	s := &Server{Options: o, node: node, log: o.Log, latency: map[string]*metrics.Histogram{}, mux: http.NewServeMux()}
+	reg := o.Registry
 	help := "Client request latency by operation."
 	for _, op := range []string{"get", "put", "delete", "scan", "session"} {
 		s.latency[op] = reg.Histogram("dkv_request_seconds", help, fmt.Sprintf("op=%q", op), 50e-6, 18)
 		help = "" // one header per metric name
 	}
 	s.statuses = reg.CounterVec("dkv_responses_total", "Client responses by outcome.", "outcome",
-		"ok", "not_found", "precondition_failed", "redirect", "unavailable", "overloaded", "unknown", "bad_request", "internal")
+		"ok", "not_found", "precondition_failed", "redirect", "unavailable", "overloaded", "unknown", "bad_request", "denied", "internal")
 	s.mux.HandleFunc("GET /v1/kv", s.timed("scan", s.scan))
 	s.mux.HandleFunc("POST /v1/sessions", s.timed("session", s.session))
 	s.mux.HandleFunc("GET /v1/status", s.status)
+	s.mux.HandleFunc("GET /v1/members", s.members)
+	s.mux.HandleFunc("POST /v1/members", s.addMember)
+	s.mux.HandleFunc("DELETE /v1/members/{id}", s.removeMember)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
 	s.mux.HandleFunc("GET /readyz", s.ready)
 	s.mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
@@ -69,6 +79,9 @@ func New(node *replica.Node, addrs map[uint64]string, timeout time.Duration, reg
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.allowed(w, r) {
+		return
+	}
 	// Handled before ServeMux, which would "clean" keys such as "a//b".
 	raw, ok := strings.CutPrefix(r.URL.EscapedPath(), keyPrefix)
 	if !ok {
@@ -100,7 +113,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) timed(op string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
+		ctx, cancel := context.WithTimeout(r.Context(), s.Timeout)
 		defer cancel()
 		h(w, r.WithContext(ctx))
 		s.latency[op].Since(start)
@@ -124,9 +137,16 @@ func (s *Server) error(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, replica.ErrNotLeader), errors.Is(err, replica.ErrLost):
 		st := s.node.Status()
-		if addr := s.leaders[st.Leader]; addr != "" && st.Leader != st.ID {
+		addr, scheme := "", "http://"
+		if m := st.Members.Find(st.Leader); m != nil && st.Leader != st.ID {
+			_, addr = SplitAddr(m.Addr)
+		}
+		if s.TLS {
+			scheme = "https://"
+		}
+		if addr != "" {
 			s.statuses["redirect"].Inc()
-			w.Header().Set("Location", "http://"+addr+r.URL.RequestURI())
+			w.Header().Set("Location", scheme+addr+r.URL.RequestURI())
 			w.WriteHeader(http.StatusTemporaryRedirect)
 			return
 		}

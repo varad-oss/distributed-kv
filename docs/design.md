@@ -69,6 +69,9 @@ sequenceDiagram
   L->>C: value and version
 ```
 
+A follower does the same with one more step: it asks the leader for `i`, waits until
+it has applied that much itself, and reads its own copy.
+
 No disk write is involved. A new leader refuses to serve reads until it has
 committed an entry of its own term, because until then it cannot know how much is
 committed.
@@ -90,12 +93,14 @@ flowchart LR
   and a bloom filter.
 - Reads pin a version of the table set, so compaction and snapshots never block
   them.
+- The recent log kept for slow followers is limited to 32 MB (`-log-mb`) and uncommitted
+  writes to 64 MB. Log not yet covered by a flush is kept as well.
 - If flushing falls behind, writes slow down and then stop, so memory and L0
   stay bounded.
 
 ## Guarantees
 
-**Consistency.** `GET`, `PUT`, `DELETE` and scans are linearizable. A scan sees one
+**Consistency.** `GET`, `PUT`, `DELETE` and scans are linearizable, on every node. A scan sees one
 point in time. `?consistency=stale` reads whatever the contacted node has.
 
 **Durability.** A 200 for a write means a majority of nodes have fsynced it. It
@@ -129,19 +134,43 @@ it refuses both reads and writes.
 | Node restarts | Loads the manifest, replays the log tail, rejoins |
 | Node far behind | Receives a snapshot streamed from a pinned version; the leader keeps working |
 | Crash during a log write | The incomplete last record is dropped. It was never acknowledged |
-| Damaged log or table | The node refuses to start, or stops, instead of serving wrong data. Wipe its directory only if a majority of the others are healthy, and see the limitation below |
+| Damaged log or table | The node refuses to start, or stops, instead of serving wrong data. Replace it with a new node under a new ID |
 | Disk write error | The node stops. After a failed fsync the page cache cannot be trusted, so it does not retry |
+
+## Changing the cluster
+
+A node is replaced while the cluster runs. Start the new one with a new ID and
+`-join`, then `dkvctl remove` the old one and `dkvctl add` the new one.
+
+- A membership is a log entry, and changes go one node at a time, so any two
+  consecutive majorities share a node.
+- A new node starts as a learner: it receives a snapshot and the log but has no
+  vote. The leader promotes it once it has caught up.
+- Each node acts on a membership as soon as it is in its log, and goes back to the
+  previous one if that entry is overwritten.
+- The leader refuses a removal that would leave no working majority, and IDs are
+  never reused, since a wiped node has forgotten its votes.
+- After the first change the stored membership wins over the `-peers` flag, so
+  restarting a node with old flags is harmless.
+
+## Security
+
+With `-tls-cert`, `-tls-key` and `-tls-ca`, nodes demand each other's certificate
+and clients use HTTPS. With `-tokens FILE`, clients need a bearer token with the
+role `read`, `write` or `admin`; only `admin` can change the membership. `/healthz`
+and `/readyz` stay open. `dkvctl certs` makes a CA and node certificates.
+
+Any certificate signed by that CA can act as any node, so use the CA for nothing
+else. Certificates and tokens are read at startup: rotate them with a rolling
+restart. Data on disk is not encrypted.
 
 ## Limitations
 
-- **Fixed membership.** Nodes cannot be added or replaced online. Restarting a
-  wiped node under its old ID is not strictly safe: it forgets its votes and
-  what it acknowledged.
-- **No TLS or authentication.** Run it on a trusted network.
-- **One Raft group.** All data is on every node, and one leader bounds write
-  throughput.
-- **Leader-only linearizable reads.** Followers add no read capacity.
-- **The recent log is kept in memory** (at least 20,000 entries), so large values
-  cost memory: 4 KB values mean about 80 MB.
+- **One Raft group, no sharding.** All data is on every node, and one leader bounds
+  write throughput. Splitting the key space needs many Raft groups, routing,
+  rebalancing and transactions across groups: a different, much larger system.
+- **Followers save the leader work but still ask it.** A follower read costs a
+  message to the leader, and all the leader's reads need a quorum round.
+- **Losing a majority for good** needs manual recovery, and there is no tool for it.
 - **Byzantine faults** and disks that lie about fsync are out of scope. The
   simulator confirms that a lying disk does lose data.

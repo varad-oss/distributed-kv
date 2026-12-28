@@ -41,11 +41,13 @@ const (
 	MsgHeartbeatResp
 	MsgSnap
 	MsgTimeoutNow
+	MsgReadIndex
+	MsgReadIndexResp
 	msgEnd
 )
 
 func (t MsgType) String() string {
-	names := [...]string{"?", "PreVote", "PreVoteResp", "Vote", "VoteResp", "App", "AppResp", "Heartbeat", "HeartbeatResp", "Snap", "TimeoutNow"}
+	names := [...]string{"?", "PreVote", "PreVoteResp", "Vote", "VoteResp", "App", "AppResp", "Heartbeat", "HeartbeatResp", "Snap", "TimeoutNow", "ReadIndex", "ReadIndexResp"}
 	if int(t) < len(names) {
 		return names[t]
 	}
@@ -60,7 +62,10 @@ func (t MsgType) String() string {
 //	               (LogIndex, LogTerm) with Rejected naming the refused index
 //	Heartbeat*     ReadSeq: read round being confirmed
 //	Snap           LogIndex, LogTerm: position of the snapshot; its contents
-//	               travel separately
+//	               travel separately, except for Members
+//	ReadIndex      ReadSeq: a follower's request; Rejected: a random number
+//	               naming the follower's incarnation
+//	ReadIndexResp  the same, with the read point in LogIndex and LogTerm
 type Message struct {
 	Type     MsgType
 	From, To uint64
@@ -73,6 +78,7 @@ type Message struct {
 	Reject   bool
 	Force    bool // vote requested by leadership transfer: ignore the lease
 	Entries  []Entry
+	Members  []byte // encoded Membership at a snapshot
 }
 
 // AppendEntry encodes e onto b.
@@ -138,7 +144,8 @@ func AppendMessage(b []byte, m *Message) []byte {
 	for _, e := range m.Entries {
 		b = AppendEntry(b, e)
 	}
-	return b
+	b = binary.AppendUvarint(b, uint64(len(m.Members)))
+	return append(b, m.Members...)
 }
 
 // DecodeMessage decodes one message. Entry data aliases b.
@@ -164,7 +171,17 @@ func DecodeMessage(b []byte) (Message, error) {
 		if e.Index != m.LogIndex+1+i {
 			return m, fmt.Errorf("%w: non-contiguous entries", ErrDecode)
 		}
+		if IsConf(e.Data) {
+			if _, err := DecodeMembership(e.Data, e.Index); err != nil {
+				return m, err
+			}
+		}
 		m.Entries = append(m.Entries, e)
+	}
+	if m.Members = d.Bytes(); d.Err == nil && (m.Type == MsgSnap || m.Members != nil) {
+		if _, err := DecodeMembership(m.Members, m.LogIndex); err != nil {
+			return m, err
+		}
 	}
 	if d.Err == nil && len(d.B) != 0 {
 		return m, fmt.Errorf("%w: trailing bytes", ErrDecode)

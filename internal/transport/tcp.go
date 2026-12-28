@@ -9,12 +9,14 @@ package transport
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +26,7 @@ import (
 )
 
 const (
-	magic        = "DKV1"
+	magic        = "DKV2"
 	kindMessages = 'm'
 	kindSnapshot = 's'
 
@@ -48,55 +50,105 @@ type Stats struct{ Sent, Dropped, BytesSent, Snapshots atomic.Uint64 }
 // exists.
 type TCP struct {
 	Stats   Stats
-	cluster string
-	id      uint64
+	cfg     Config
 	ln      net.Listener
 	log     *slog.Logger
-	peers   map[uint64]*peer
 	handler Handler
 	blocked sync.Map // peer ID -> true; see Block
 
-	mu     sync.Mutex
-	conns  map[net.Conn]bool
-	closed bool
-	stop   chan struct{}
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	peers   map[uint64]*peer
+	members *raft.Membership
+	conns   map[net.Conn]bool
+	closed  bool
+	stop    chan struct{}
+	wg      sync.WaitGroup
 }
 
 type peer struct {
 	id      uint64
-	addr    string
+	addr    atomic.Pointer[string]
 	queue   chan raft.Message
 	snapped atomic.Bool // a snapshot is being sent
+	stop    chan struct{}
 }
 
-// Listen binds addr. peers maps every other node's ID to its address. Nodes
-// only talk to nodes with the same cluster name.
-func Listen(cluster string, id uint64, addr string, peers map[uint64]string, log *slog.Logger) (*TCP, error) {
-	ln, err := net.Listen("tcp", addr)
+// Config describes this node.
+type Config struct {
+	Cluster   string // nodes only talk to nodes with the same cluster name
+	ID        uint64
+	Listen    string
+	Advertise string      // where peers can reach this node
+	TLS       *tls.Config // if set, both sides must present a certificate
+	Log       *slog.Logger
+}
+
+// maxPeers bounds how many unknown nodes can make this one remember them.
+const maxPeers = 256
+
+// Listen binds the listen address. Peers come from SetMembers.
+func Listen(cfg Config) (*TCP, error) {
+	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, err
 	}
-	t := &TCP{cluster: cluster, id: id, ln: ln, log: log, peers: map[uint64]*peer{}, conns: map[net.Conn]bool{}, stop: make(chan struct{})}
-	for pid, a := range peers {
-		t.peers[pid] = &peer{id: pid, addr: a, queue: make(chan raft.Message, queueLen)}
+	if cfg.TLS != nil {
+		ln = tls.NewListener(ln, cfg.TLS)
 	}
-	return t, nil
+	return &TCP{cfg: cfg, ln: ln, log: cfg.Log, peers: map[uint64]*peer{}, conns: map[net.Conn]bool{}, stop: make(chan struct{})}, nil
+}
+
+// SetMembers connects to the members and forgets those that were removed.
+func (t *TCP) SetMembers(m *raft.Membership) {
+	for _, x := range m.Members {
+		addr, _, _ := strings.Cut(x.Addr, "/")
+		if x.ID != t.cfg.ID && addr != "" {
+			t.setPeer(x.ID, addr)
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.members != nil {
+		for _, x := range t.members.Members {
+			if p := t.peers[x.ID]; p != nil && m.Find(x.ID) == nil {
+				close(p.stop)
+				delete(t.peers, x.ID)
+			}
+		}
+	}
+	t.members = m
+}
+
+func (t *TCP) setPeer(id uint64, addr string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	p := t.peers[id]
+	if p == nil {
+		if t.closed {
+			return
+		}
+		p = &peer{id: id, queue: make(chan raft.Message, queueLen), stop: make(chan struct{})}
+		p.addr.Store(&addr)
+		t.peers[id] = p
+		t.wg.Add(1)
+		go t.sendLoop(p)
+		return
+	}
+	p.addr.Store(&addr)
+}
+
+func (t *TCP) peer(id uint64) *peer {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.peers[id]
 }
 
 // Addr is the bound address.
 func (t *TCP) Addr() net.Addr { return t.ln.Addr() }
 
-// SetPeer changes a peer's address. It must be called before Serve.
-func (t *TCP) SetPeer(id uint64, addr string) { t.peers[id].addr = addr }
-
-// Serve starts sending and receiving.
+// Serve starts receiving.
 func (t *TCP) Serve(h Handler) {
 	t.handler = h
-	for _, p := range t.peers {
-		t.wg.Add(1)
-		go t.sendLoop(p)
-	}
 	t.wg.Add(1)
 	go t.acceptLoop()
 }
@@ -149,7 +201,14 @@ func (t *TCP) Close() {
 }
 
 func (t *TCP) dial(p *peer, kind byte) (net.Conn, error) {
-	c, err := net.DialTimeout("tcp", p.addr, dialTimeout)
+	var c net.Conn
+	var err error
+	d := &net.Dialer{Timeout: dialTimeout}
+	if t.cfg.TLS != nil {
+		c, err = tls.DialWithDialer(d, "tcp", *p.addr.Load(), t.cfg.TLS)
+	} else {
+		c, err = d.Dial("tcp", *p.addr.Load())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -157,9 +216,11 @@ func (t *TCP) dial(p *peer, kind byte) (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	hello := append([]byte(magic), kind)
-	hello = binary.AppendUvarint(hello, t.id)
-	hello = binary.AppendUvarint(hello, uint64(len(t.cluster)))
-	hello = append(hello, t.cluster...)
+	hello = binary.AppendUvarint(hello, t.cfg.ID)
+	for _, f := range []string{t.cfg.Cluster, t.cfg.Advertise} {
+		hello = binary.AppendUvarint(hello, uint64(len(f)))
+		hello = append(hello, f...)
+	}
 	c.SetWriteDeadline(time.Now().Add(writeTimeout))
 	if _, err := c.Write(hello); err != nil {
 		t.untrack(c)
@@ -170,7 +231,7 @@ func (t *TCP) dial(p *peer, kind byte) (net.Conn, error) {
 
 // Send queues a message without blocking.
 func (t *TCP) Send(m raft.Message) {
-	p := t.peers[m.To]
+	p := t.peer(m.To)
 	if p == nil || t.isBlocked(m.To) {
 		t.Stats.Dropped.Add(1)
 		return
@@ -202,7 +263,7 @@ func (t *TCP) sendLoop(p *peer) {
 		}
 		retryAt = time.Now().Add(100 * time.Millisecond)
 		if !down {
-			t.log.Warn("peer unreachable", "peer", p.id, "addr", p.addr, "err", err)
+			t.log.Warn("peer unreachable", "peer", p.id, "addr", *p.addr.Load(), "err", err)
 			down = true
 		}
 	}
@@ -210,6 +271,8 @@ func (t *TCP) sendLoop(p *peer) {
 		var m raft.Message
 		select {
 		case m = <-p.queue:
+		case <-p.stop:
+			return
 		case <-t.stop:
 			return
 		}
@@ -271,8 +334,8 @@ func (t *TCP) sendLoop(p *peer) {
 
 // SendSnapshot streams a snapshot in the background.
 func (t *TCP) SendSnapshot(m raft.Message, s *lsm.Snapshot, done func(bool)) {
-	p := t.peers[m.To]
 	t.mu.Lock()
+	p := t.peers[m.To]
 	ok := !t.closed && p != nil && !t.isBlocked(m.To) && p.snapped.CompareAndSwap(false, true)
 	if ok {
 		t.wg.Add(1)
@@ -391,16 +454,28 @@ func (t *TCP) receive(c net.Conn) error {
 	if err != nil {
 		return err
 	}
-	n, err := binary.ReadUvarint(r)
-	if err != nil || n > 256 {
-		return fmt.Errorf("bad handshake: %v", err)
+	var field [2]string
+	for i := range field {
+		n, err := binary.ReadUvarint(r)
+		if err != nil || n > 256 {
+			return fmt.Errorf("bad handshake: %v", err)
+		}
+		b := make([]byte, n)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return err
+		}
+		field[i] = string(b)
 	}
-	name := make([]byte, n)
-	if _, err := io.ReadFull(r, name); err != nil {
-		return err
+	if field[0] != t.cfg.Cluster || from == t.cfg.ID {
+		return fmt.Errorf("refusing node %d of cluster %q", from, field[0])
 	}
-	if t.peers[from] == nil || string(name) != t.cluster {
-		return fmt.Errorf("refusing node %d of cluster %q", from, name)
+	// The sender may belong to a membership this node has not heard of yet, as
+	// when this node is being added. Learn where to send the replies.
+	t.mu.Lock()
+	learn := t.peers[from] == nil && field[1] != "" && len(t.peers) < maxPeers
+	t.mu.Unlock()
+	if learn {
+		t.setPeer(from, field[1])
 	}
 	if hello[4] == kindSnapshot {
 		m, err := readFrame(r)

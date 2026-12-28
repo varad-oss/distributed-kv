@@ -108,3 +108,35 @@ code and a large dependency for something Raft does not need.
 `curl` works, versions map to `ETag` / `If-Match`, and followers redirect with 307. A status
 code always says whether a write can have happened: 503 and 429 mean no, 504
 means unknown.
+
+## 12. Membership changes one node at a time
+
+The thesis offers two methods. Changing one node at a time (§4.1) needs no special
+quorum, because consecutive majorities always overlap. It has a known trap: a new
+leader must commit an entry of its own term before changing anything, or two
+configurations that do not overlap can both be in force. That rule has its own test
+and mutation.
+
+*Rejected:* joint consensus, which can swap several nodes in one step but needs two
+majorities at once for every decision. Replacing a node takes two steps here, and
+that is enough.
+
+*Also rejected:* adding nodes as voters at once. An empty voter raises the quorum
+while contributing nothing.
+
+## 13. Follower reads through the leader's read index
+
+A follower asks the leader for a read point, waits to apply it and answers from its
+own disk. Values then leave from every node, not just the leader. The request
+carries a number chosen at startup, because an answer meant for the node before it restarted
+would name a point that is too old.
+
+*Rejected:* follower leases, for the same reason as leader leases in decision 5.
+
+## 14. Mutual TLS between nodes, tokens for clients
+
+Nodes are few and long-lived, which suits certificates. Clients are many, and tokens
+work with `curl`. Both use the standard library.
+
+*Rejected:* client certificates signed by the same CA, since a client could then
+pose as a node.

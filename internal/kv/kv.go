@@ -98,6 +98,7 @@ func Decode(b []byte) (Command, error) {
 const (
 	dataPrefix    = 'd'
 	sessionPrefix = 's'
+	membersKey    = "m" // the latest committed raft.Membership
 )
 
 func dataKey(k []byte) []byte { return append(append(make([]byte, 0, len(k)+1), dataPrefix), k...) }
@@ -163,7 +164,10 @@ func (m *Machine) Reload() error {
 func (m *Machine) Apply(e raft.Entry) (Result, error) {
 	m.batch.Reset()
 	res := Result{}
-	if len(e.Data) > 0 {
+	if raft.IsConf(e.Data) {
+		m.batch.Put([]byte(membersKey), e.Data)
+		res.Version = e.Index
+	} else if len(e.Data) > 0 {
 		c, err := Decode(e.Data)
 		if err != nil {
 			return res, err // proposers validate, so this is corruption
@@ -230,6 +234,15 @@ func (m *Machine) execute(c Command, index uint64) (Result, error) {
 		m.batch.Put(key, c.Value)
 	}
 	return Result{Version: index}, nil
+}
+
+// Members returns the last membership applied to db, or nil if it never changed.
+func Members(db *lsm.DB) (*raft.Membership, error) {
+	b, index, ok, err := db.Get([]byte(membersKey))
+	if err != nil || !ok {
+		return nil, err
+	}
+	return raft.DecodeMembership(b, index)
 }
 
 // Item is a key with its value and version.
