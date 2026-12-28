@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/varad-oss/distributed-kv/internal/certs"
 	"github.com/varad-oss/distributed-kv/internal/lsm"
 	"github.com/varad-oss/distributed-kv/internal/metrics"
 	"github.com/varad-oss/distributed-kv/internal/raft"
@@ -41,6 +43,12 @@ type config struct {
 	timeout    time.Duration
 	memtable   int
 	cache      int
+	logMB      int
+	join       bool
+	cert       string
+	key        string
+	ca         string
+	tokens     string
 }
 
 type member struct{ raft, http string }
@@ -75,7 +83,7 @@ func main() {
 	var c config
 	flag.Uint64Var(&c.id, "id", 0, "this node's ID (required)")
 	flag.StringVar(&c.cluster, "cluster", "dkv", "cluster name; nodes refuse peers of other clusters")
-	flag.StringVar(&c.peers, "peers", "", "all members as ID=raftHost:port/httpHost:port, comma separated (required)")
+	flag.StringVar(&c.peers, "peers", "", "initial members as ID=raftHost:port/httpHost:port, comma separated (required). Ignored once the membership has been changed")
 	flag.StringVar(&c.dir, "data", "", "data directory (required)")
 	flag.StringVar(&c.raftListen, "raft-listen", "", "peer listen address (default: port of this node's entry, all interfaces)")
 	flag.StringVar(&c.httpListen, "http-listen", "", "client listen address (default: port of this node's entry, all interfaces)")
@@ -86,6 +94,12 @@ func main() {
 	flag.DurationVar(&c.timeout, "timeout", 5*time.Second, "client request timeout")
 	flag.IntVar(&c.memtable, "memtable-mb", 16, "memtable size in MiB")
 	flag.IntVar(&c.cache, "cache-mb", 64, "block cache size in MiB")
+	flag.IntVar(&c.logMB, "log-mb", 32, "memory for recent log entries, in MiB")
+	flag.BoolVar(&c.join, "join", false, "start empty and wait to be added to a running cluster; -peers then needs only this node's entry")
+	flag.StringVar(&c.cert, "tls-cert", "", "certificate for peers and clients; needs -tls-key and -tls-ca")
+	flag.StringVar(&c.key, "tls-key", "", "private key of -tls-cert")
+	flag.StringVar(&c.ca, "tls-ca", "", "CA that signs every node's certificate; use it for nothing else")
+	flag.StringVar(&c.tokens, "tokens", "", "file of \"read|write|admin TOKEN\" lines; clients then need one of them")
 	flag.Parse()
 
 	h := slog.Handler(slog.NewTextHandler(os.Stderr, nil))
@@ -111,7 +125,7 @@ func run(c config, log *slog.Logger) error {
 	if c.dir == "" {
 		return errors.New("-data is required")
 	}
-	if c.memtable <= 0 || c.cache <= 0 || c.tick <= 0 || c.timeout <= 0 {
+	if c.memtable <= 0 || c.cache <= 0 || c.logMB <= 0 || c.tick <= 0 || c.timeout <= 0 {
 		return errors.New("sizes and durations must be positive")
 	}
 	if c.raftListen == "" {
@@ -132,16 +146,34 @@ func run(c config, log *slog.Logger) error {
 		return err
 	}
 
-	var ids []uint64
-	peerAddrs, httpAddrs := map[uint64]string{}, map[uint64]string{}
-	for id, m := range members {
-		ids = append(ids, id)
-		httpAddrs[id] = m.http
-		if id != c.id {
-			peerAddrs[id] = m.raft
+	var peerTLS, clientTLS *tls.Config
+	if c.cert != "" || c.key != "" || c.ca != "" {
+		if peerTLS, clientTLS, err = certs.Load(c.cert, c.key, c.ca); err != nil {
+			return fmt.Errorf("TLS: %w", err)
 		}
 	}
-	net_, err := transport.Listen(c.cluster, c.id, c.raftListen, peerAddrs, log)
+	var tokens *server.Tokens
+	if c.tokens != "" {
+		f, err := os.Open(c.tokens)
+		if err != nil {
+			return err
+		}
+		tokens, err = server.ParseTokens(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if clientTLS == nil {
+			log.Warn("tokens are sent in the clear without TLS")
+		}
+	}
+	var initial []raft.Member
+	if !c.join {
+		for id, m := range members {
+			initial = append(initial, raft.Member{ID: id, Addr: server.JoinAddr(m.raft, m.http)})
+		}
+	}
+	net_, err := transport.Listen(transport.Config{Cluster: c.cluster, ID: c.id, Listen: c.raftListen, Advertise: self.raft, TLS: peerTLS, Log: log})
 	if err != nil {
 		return err
 	}
@@ -152,9 +184,9 @@ func run(c config, log *slog.Logger) error {
 	batch := reg.Histogram("dkv_log_batch_entries", "Entries sharing one fsync.", "", 1, 13)
 	start := time.Now()
 	node, err := replica.Start(replica.Config{
-		ID: c.id, Peers: ids, FS: vfs.OS{}, Dir: c.dir,
+		ID: c.id, Members: initial, FS: vfs.OS{}, Dir: c.dir,
 		Store:         lsm.Options{MemtableSize: c.memtable << 20, BlockCacheSize: c.cache << 20},
-		ElectionTicks: c.election, Seed: uint64(time.Now().UnixNano()),
+		ElectionTicks: c.election, RetainBytes: c.logMB << 20, Seed: uint64(time.Now().UnixNano()),
 		OnSave: func(n int, d time.Duration) {
 			fsync.Observe(d.Seconds())
 			if n > 0 {
@@ -171,11 +203,14 @@ func run(c config, log *slog.Logger) error {
 	registerGauges(reg, node, net_)
 	net_.Serve(node)
 
-	srv := &http.Server{Addr: c.httpListen, Handler: server.New(node, httpAddrs, c.timeout, reg, log),
+	srv := &http.Server{Addr: c.httpListen, Handler: server.New(node, server.Options{Timeout: c.timeout, Registry: reg, Log: log, TLS: clientTLS != nil, Tokens: tokens}),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
 	ln, err := net.Listen("tcp", c.httpListen)
 	if err != nil {
 		return err
+	}
+	if clientTLS != nil {
+		ln = tls.NewListener(ln, clientTLS)
 	}
 	failed := make(chan error, 2)
 	go func() { failed <- srv.Serve(ln) }()

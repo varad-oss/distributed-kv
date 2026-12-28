@@ -1,0 +1,27 @@
+write 128B             clients=1          122 ops/s  errors=0  max gap 17 ms
+  write p50    8.07 ms  p95   11.43 ms  p99   13.04 ms  max   17.16 ms
+write 128B             clients=16         915 ops/s  errors=0  max gap 19 ms
+  write p50   17.83 ms  p95   20.14 ms  p99   22.20 ms  max   30.18 ms
+write 128B             clients=64        3501 ops/s  errors=0  max gap 14 ms
+  write p50   18.29 ms  p95   22.32 ms  p99   24.26 ms  max   29.77 ms
+write 128B             clients=256      11693 ops/s  errors=0  max gap 18 ms
+  write p50   21.23 ms  p95   30.11 ms  p99   34.61 ms  max   66.67 ms
+write 4KB              clients=64        3264 ops/s  errors=0  max gap 18 ms
+  write p50   19.37 ms  p95   25.95 ms  p99   29.98 ms  max   36.66 ms
+read                   clients=1         8079 ops/s  errors=0  max gap 20 ms
+  read  p50    0.10 ms  p95    0.23 ms  p99    0.38 ms  max   19.67 ms
+read                   clients=64       77061 ops/s  errors=0  max gap 2 ms
+  read  p50    0.75 ms  p95    1.55 ms  p99    2.12 ms  max    7.80 ms
+read                   clients=256      95967 ops/s  errors=0  max gap 2 ms
+  read  p50    2.50 ms  p95    4.66 ms  p99    5.97 ms  max   11.88 ms
+read, all nodes        clients=256      80254 ops/s  errors=0  max gap 3 ms
+  read  p50    2.70 ms  p95    7.12 ms  p99   12.66 ms  max   52.54 ms
+95% read / 5% write    clients=64       58442 ops/s  errors=0  max gap 7 ms
+  read  p50    0.41 ms  p95    0.92 ms  p99    1.37 ms  max   10.05 ms
+  write p50   12.71 ms  p95   15.52 ms  p99   17.88 ms  max   20.95 ms
+50% read / 50% write   clients=64        7927 ops/s  errors=0  max gap 12 ms
+  read  p50    0.27 ms  p95    0.70 ms  p99    1.09 ms  max    6.34 ms
+  write p50   15.85 ms  p95   19.36 ms  p99   20.97 ms  max   25.22 ms
+node RSS 271 MB
+node RSS 270 MB
+node RSS 284 MB

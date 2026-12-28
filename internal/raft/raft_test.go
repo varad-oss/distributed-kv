@@ -549,7 +549,6 @@ func TestSingleNode(t *testing.T) {
 func TestInvalidConfig(t *testing.T) {
 	ok := Config{ID: 1, Peers: []uint64{1, 2, 3}, ElectionTicks: 10, HeartbeatTicks: 1}
 	for name, f := range map[string]func(*Config){
-		"not a member":  func(c *Config) { c.ID = 9 },
 		"duplicate":     func(c *Config) { c.Peers = []uint64{1, 2, 2} },
 		"zero id":       func(c *Config) { c.Peers = []uint64{1, 0} },
 		"timing":        func(c *Config) { c.ElectionTicks = 1 },
@@ -576,4 +575,145 @@ func FuzzDecodeMessage(f *testing.F) {
 			t.Fatalf("round trip: %+v vs %+v (%v)", m, m2, err)
 		}
 	})
+}
+
+// commit makes the cluster settle and fails unless index i was applied.
+func (c *cluster) commit(i uint64, term uint64, err error) {
+	c.t.Helper()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.settle()
+	if e := c.chosen[i]; e.Term != term {
+		c.t.Fatalf("entry %d did not commit", i)
+	}
+}
+
+// join starts an empty node that is not a member yet.
+func (c *cluster) join(id uint64) {
+	c.d[id] = &disk{}
+	ids := c.ids
+	c.ids = nil
+	c.start(id)
+	c.ids = append(ids, id)
+}
+
+func TestMembershipChange(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	r := c.elect(1)
+	c.join(4)
+	c.commit(r.ProposeChange(Change{Op: AddLearner, Member: Member{ID: 4, Addr: "x"}}))
+	if r.quorum() != 2 || r.conf().voter(4) {
+		t.Fatal("a learner counts as a voter")
+	}
+	// A learner's acknowledgement must not commit anything.
+	c.drop = isolate(2, 3)
+	i := propose(t, r, "x")
+	c.settle()
+	if r.log.committed >= i {
+		t.Fatal("committed by a learner")
+	}
+	if _, _, err := r.ProposeChange(Change{Op: Promote, Member: Member{ID: 4}}); err != nil {
+		t.Fatal(err) // allowed: nodes 2 and 3 were heard from recently
+	}
+	if _, _, err := r.ProposeChange(Change{Op: Remove, Member: Member{ID: 2}}); err != ErrConfBusy {
+		t.Fatalf("two changes at once: %v", err)
+	}
+	c.drop = nil
+	c.tick(3)
+	if !c.n[2].conf().voter(4) || r.quorum() != 3 {
+		t.Fatal("not promoted everywhere")
+	}
+	if _, _, err := r.ProposeChange(Change{Op: Remove, Member: Member{ID: 1}}); err != ErrRemoveLeader {
+		t.Fatalf("leader removing itself: %v", err)
+	}
+	c.commit(r.ProposeChange(Change{Op: Remove, Member: Member{ID: 2}}))
+	if _, _, err := r.ProposeChange(Change{Op: AddLearner, Member: Member{ID: 2}}); err == nil {
+		t.Fatal("reused the ID of a removed node")
+	}
+	// The removed node cannot disturb the others.
+	term := r.term
+	c.tick(60)
+	if r.role != Leader || r.term != term {
+		t.Fatal("a removed node deposed the leader")
+	}
+	// With node 3 silent, removing node 4 would leave no working majority.
+	c.drop = isolate(3)
+	for range 10 {
+		r.Tick()
+		c.settle()
+	}
+	if _, _, err := r.ProposeChange(Change{Op: Remove, Member: Member{ID: 4}}); err == nil {
+		t.Fatal("removed a node the majority depends on")
+	}
+}
+
+// A configuration that is overwritten must stop applying (thesis §4.1).
+func TestTruncatedMembershipIsUndone(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	r := c.elect(1)
+	c.drop = isolate(1)
+	if _, _, err := r.ProposeChange(Change{Op: Remove, Member: Member{ID: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	c.settle()
+	if r.quorum() != 2 || len(r.conf().Members) != 2 {
+		t.Fatal("not in effect on append")
+	}
+	c.n[2].campaign(false, true)
+	c.settle()
+	c.drop = nil
+	c.tick(30)
+	if r.role == Leader || len(r.conf().Members) != 3 || !reflect.DeepEqual(r.voters, []uint64{1, 2, 3}) {
+		t.Fatalf("still using %+v", r.conf())
+	}
+}
+
+// Before a leader has committed in its own term, a configuration it does not
+// know of may be in force. Changing it then could split the cluster.
+func TestNoMembershipChangeBeforeFirstCommit(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	r := c.n[1]
+	r.campaign(false, true)
+	r.Step(Message{Type: MsgVoteResp, From: 2, To: 1, Term: 1})
+	if _, _, err := r.ProposeChange(Change{Op: Remove, Member: Member{ID: 3}}); err != ErrConfBusy {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestFollowerRead(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	r := c.elect(1)
+	c.tick(2)
+	i := propose(t, r, "x")
+	c.drop = func(m Message) bool { return m.To == 2 && m.Type == MsgApp }
+	c.settle() // committed by 1 and 3; node 2 does not have it
+	f := c.n[2]
+	if err := f.ReadIndex(7); err != nil {
+		t.Fatal(err)
+	}
+	c.settle()
+	if rs, ok := c.reads[7]; ok {
+		t.Fatalf("answered %+v before applying entry %d", rs, i)
+	}
+	c.drop = nil
+	c.tick(3)
+	if rs := c.reads[7]; !rs.OK || rs.Index < i || f.log.applied < i {
+		t.Fatalf("got %+v with %d applied", rs, f.log.applied)
+	}
+	// An answer meant for this node before it restarted names an old point.
+	if err := f.ReadIndex(8); err != nil {
+		t.Fatal(err)
+	}
+	f.Step(Message{Type: MsgReadIndexResp, From: 1, To: 2, Term: f.term, ReadSeq: 1 << 60, Rejected: f.inc + 1, LogIndex: 1, LogTerm: 1})
+	if len(f.fwd) != 1 {
+		t.Fatal("accepted an answer to an earlier incarnation")
+	}
+	// Losing the leader fails the read instead of leaving it waiting.
+	f.Step(Message{Type: MsgHeartbeat, From: 3, To: 2, Term: f.term + 1})
+	c.drop = func(Message) bool { return true }
+	c.pump(2)
+	if rs, ok := c.reads[8]; !ok || rs.OK {
+		t.Fatalf("read survived a change of leader: %+v", rs)
+	}
 }

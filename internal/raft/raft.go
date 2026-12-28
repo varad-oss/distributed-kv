@@ -27,7 +27,7 @@ var ErrNotLeader = errors.New("raft: not the leader")
 // Config configures a node. Time is measured in calls to Tick.
 type Config struct {
 	ID              uint64
-	Peers           []uint64 // all members, including ID
+	Peers           []uint64 // initial voters; empty for a node waiting to be added
 	ElectionTicks   int      // minimum election timeout; actual is uniform in [n, 2n)
 	HeartbeatTicks  int
 	SnapshotTicks   int // give up waiting for a follower to install a snapshot
@@ -42,6 +42,7 @@ type Config struct {
 	OffsetTerm uint64
 	Entries    []Entry
 	Applied    uint64
+	Members    *Membership // as of Applied; replaces Peers if set
 }
 
 type progressState uint8
@@ -63,16 +64,21 @@ type progress struct {
 	snapTicks int
 	active    bool   // heard from since the last quorum check
 	readSeq   uint64 // highest read round acknowledged
+	quiet     int    // ticks since last heard from
 }
 
 func (p *progress) toProbe(next uint64) {
 	p.state, p.next, p.inflight, p.probeSent = probe, max(next, p.match+1), nil, false
 }
 
+// pendingRead is a read waiting on the leader for its quorum round seq. If from
+// is set it belongs to that follower, whose request was id at incarnation inc.
 type pendingRead struct {
 	id    uint64
 	index uint64
 	seq   uint64
+	from  uint64
+	inc   uint64
 }
 
 // Raft is one node's consensus state. It is not safe for concurrent use.
@@ -92,12 +98,22 @@ type Raft struct {
 
 	prs        map[uint64]*progress // leader only
 	order      []uint64             // other members, sorted, for determinism
+	voters     []uint64
+	confs      []*Membership // [0] is as of applied; later ones may be undone
 	transferee uint64
 
 	readSeq   uint64
 	readSent  uint64
-	heldReads []uint64      // waiting for the first commit of this term
+	heldReads []pendingRead // waiting for the first commit of this term
 	reads     []pendingRead // waiting for a quorum to confirm leadership
+
+	// Reads on a node that is not leader: first the leader names a read
+	// point, then this node waits until it has applied that much.
+	inc     uint64
+	fwdSeq  uint64
+	fwdSend bool
+	fwd     []pendingRead
+	waitApp []pendingRead
 
 	saved    HardState // durable
 	saving   bool      // a Save is in progress
@@ -140,36 +156,46 @@ type Save struct {
 
 // New restores a node from persisted state.
 func New(cfg Config) (*Raft, error) {
-	if cfg.ID == 0 || !slices.Contains(cfg.Peers, cfg.ID) {
-		return nil, fmt.Errorf("raft: node %d is not a member of %v", cfg.ID, cfg.Peers)
+	if cfg.ID == 0 || slices.Contains(cfg.Peers, 0) {
+		return nil, errors.New("raft: node IDs must be non-zero")
 	}
 	if cfg.HeartbeatTicks <= 0 || cfg.ElectionTicks <= cfg.HeartbeatTicks {
 		return nil, errors.New("raft: election timeout must exceed the heartbeat interval")
 	}
 	r := &Raft{cfg: cfg, term: cfg.Hard.Term, vote: cfg.Hard.Vote, saved: cfg.Hard,
 		rng: rand.New(rand.NewPCG(cfg.Seed, cfg.ID))}
-	r.log = raftLog{offset: cfg.Offset, offsetTerm: cfg.OffsetTerm, entries: cfg.Entries}
+	r.log = raftLog{offset: cfg.Offset, offsetTerm: cfg.OffsetTerm, entries: cfg.Entries, bytes: size(cfg.Entries)}
 	if cfg.Applied < cfg.Offset || cfg.Applied > r.log.last() {
 		return nil, fmt.Errorf("raft: applied index %d outside log (%d, %d]", cfg.Applied, cfg.Offset, r.log.last())
 	}
 	r.log.stable, r.log.committed, r.log.applied = r.log.last(), cfg.Applied, cfg.Applied
-	for _, p := range cfg.Peers {
-		if p == 0 {
-			return nil, errors.New("raft: node IDs must be non-zero")
-		}
-		if p != cfg.ID {
-			r.order = append(r.order, p)
+	members := cfg.Members
+	if members == nil {
+		members = &Membership{}
+		for _, p := range slices.Sorted(slices.Values(cfg.Peers)) {
+			if members.Find(p) != nil {
+				return nil, errors.New("raft: duplicate node ID")
+			}
+			members.Members = append(members.Members, Member{ID: p})
 		}
 	}
-	slices.Sort(r.order)
-	if len(slices.Compact(slices.Clone(r.order))) != len(cfg.Peers)-1 {
-		return nil, errors.New("raft: duplicate node ID")
+	r.confs = []*Membership{members}
+	for _, e := range cfg.Entries {
+		if e.Index > cfg.Applied && IsConf(e.Data) {
+			m, err := DecodeMembership(e.Data, e.Index)
+			if err != nil {
+				return nil, err
+			}
+			r.confs = append(r.confs, m)
+		}
 	}
+	r.inc = r.rng.Uint64()
+	r.reconfigure()
 	r.resetTimeout()
 	return r, nil
 }
 
-func (r *Raft) quorum() int { return len(r.cfg.Peers)/2 + 1 }
+func (r *Raft) quorum() int { return len(r.voters)/2 + 1 }
 
 func (r *Raft) resetTimeout() {
 	r.electionElapsed = 0
@@ -182,12 +208,13 @@ type Status struct {
 	Role                                 Role
 	Commit, Applied, LastIndex, FirstLog uint64
 	Match                                map[uint64]uint64 // leader only
+	Members                              *Membership
 }
 
 // Status returns the current state.
 func (r *Raft) Status() Status {
 	s := Status{ID: r.cfg.ID, Term: r.term, Leader: r.lead, Role: r.role, Commit: r.log.committed,
-		Applied: r.log.applied, LastIndex: r.log.last(), FirstLog: r.log.offset + 1}
+		Applied: r.log.applied, LastIndex: r.log.last(), FirstLog: r.log.offset + 1, Members: r.conf()}
 	if r.role == Leader {
 		s.Match = map[uint64]uint64{r.cfg.ID: r.log.stable}
 		for id, p := range r.prs {
@@ -205,13 +232,14 @@ func (r *Raft) reset(term uint64) {
 	}
 	r.lead, r.votes, r.prs, r.transferee = 0, nil, nil, 0
 	r.heartbeatElapsed = 0
-	for _, id := range r.heldReads {
-		r.readyRds = append(r.readyRds, ReadState{ID: id})
+	for _, rds := range [][]pendingRead{r.heldReads, r.reads, r.fwd} {
+		for _, rd := range rds {
+			if rd.from == 0 { // followers notice the change of leader themselves
+				r.readyRds = append(r.readyRds, ReadState{ID: rd.id})
+			}
+		}
 	}
-	for _, rd := range r.reads {
-		r.readyRds = append(r.readyRds, ReadState{ID: rd.id})
-	}
-	r.heldReads, r.reads = nil, nil
+	r.heldReads, r.reads, r.fwd, r.fwdSend = nil, nil, nil, false
 	r.resetTimeout()
 }
 
@@ -228,6 +256,10 @@ func (r *Raft) campaign(pre, force bool) {
 	if r.restored != nil {
 		return // the state machine is still waiting for a snapshot
 	}
+	if !r.conf().voter(r.cfg.ID) {
+		r.becomeFollower(r.term, 0) // a learner, removed, or not yet added
+		return
+	}
 	term := r.term + 1
 	typ := MsgVote
 	if pre {
@@ -241,7 +273,10 @@ func (r *Raft) campaign(pre, force bool) {
 	if r.tally() {
 		return
 	}
-	for _, p := range r.order {
+	for _, p := range r.voters {
+		if p == r.cfg.ID {
+			continue
+		}
 		r.sendAfter(Message{Type: typ, To: p, Term: term, LogIndex: r.log.last(), LogTerm: r.log.lastTerm(), Force: force})
 	}
 }
@@ -249,10 +284,10 @@ func (r *Raft) campaign(pre, force bool) {
 // tally acts on the votes so far and reports whether the round ended.
 func (r *Raft) tally() bool {
 	yes, no := 0, 0
-	for _, v := range r.votes {
-		if v {
+	for _, id := range r.voters { // others' votes do not count
+		if v, ok := r.votes[id]; ok && v {
 			yes++
-		} else {
+		} else if ok {
 			no++
 		}
 	}
@@ -286,7 +321,7 @@ func (r *Raft) becomeLeader() {
 
 func (r *Raft) appendEntry(data []byte) uint64 {
 	i := r.log.last() + 1
-	r.log.truncateAndAppend([]Entry{{Index: i, Term: r.term, Data: data}})
+	r.append([]Entry{{Index: i, Term: r.term, Data: data}})
 	return i
 }
 
@@ -299,9 +334,11 @@ func (r *Raft) Tick() {
 		if r.electionElapsed >= r.timeout {
 			r.campaign(true, false)
 		}
+		r.fwdSend = r.fwdSend || len(r.fwd) > 0 // the request or its answer was lost
 		return
 	}
 	for _, p := range r.order {
+		r.prs[p].quiet++
 		if pr := r.prs[p]; pr.state == snapshot {
 			if pr.snapTicks++; pr.snapTicks > r.cfg.SnapshotTicks {
 				pr.toProbe(pr.match + 1)
@@ -312,11 +349,13 @@ func (r *Raft) Tick() {
 		// Check quorum: a leader that cannot reach a majority steps down, so
 		// clients stop waiting on it and learn to look elsewhere.
 		r.electionElapsed, r.transferee = 0, 0
-		n := 1
-		for _, pr := range r.prs {
-			if pr.active {
+		n := 0
+		for _, id := range r.voters {
+			if id == r.cfg.ID || r.prs[id].active {
 				n++
 			}
+		}
+		for _, pr := range r.prs {
 			pr.active = false
 		}
 		if n < r.quorum() {
@@ -333,6 +372,9 @@ func (r *Raft) Tick() {
 // Propose appends a command to the log if this node is leader. The command is
 // committed only when an entry with the returned index and term is applied.
 func (r *Raft) Propose(data []byte) (index, term uint64, err error) {
+	if IsConf(data) {
+		return 0, 0, ErrConfInvalid // only ProposeChange may make these
+	}
 	if r.role != Leader || r.transferee != 0 {
 		return 0, 0, ErrNotLeader
 	}
@@ -340,27 +382,38 @@ func (r *Raft) Propose(data []byte) (index, term uint64, err error) {
 }
 
 // ReadIndex asks for a linearizable read point (Raft thesis §6.4). The answer
-// arrives in Ready.Reads with the same id. Requests made between two calls to
+// arrives in Ready.Reads with the same id. Any node that knows a leader can ask;
+// others forward the question to it. Requests made between two calls to
 // Ready share one round of heartbeats.
 func (r *Raft) ReadIndex(id uint64) error {
-	if r.role != Leader {
+	switch {
+	case r.role == Leader:
+		r.leaderRead(pendingRead{id: id})
+	case r.lead == 0:
 		return ErrNotLeader
+	default: // ask the leader, with everything else asked before the next Ready
+		r.fwd = append(r.fwd, pendingRead{id: id, seq: r.fwdSeq + 1})
+		r.fwdSend = true
 	}
-	if t, _ := r.log.term(r.log.committed); t != r.term {
-		// Until an entry of this term commits, the commit index may lag
-		// writes acknowledged by the previous leader.
-		r.heldReads = append(r.heldReads, id)
-		return nil
-	}
-	r.addRead(id)
 	return nil
 }
 
-func (r *Raft) addRead(id uint64) {
+func (r *Raft) leaderRead(rd pendingRead) {
+	if t, _ := r.log.term(r.log.committed); t != r.term {
+		// Until an entry of this term commits, the commit index may lag
+		// writes acknowledged by the previous leader.
+		r.heldReads = append(r.heldReads, rd)
+		return
+	}
+	r.addRead(rd)
+}
+
+func (r *Raft) addRead(rd pendingRead) {
 	if r.readSeq == r.readSent {
 		r.readSeq++
 	}
-	r.reads = append(r.reads, pendingRead{id: id, index: r.log.committed, seq: r.readSeq})
+	rd.index, rd.seq = r.log.committed, r.readSeq
+	r.reads = append(r.reads, rd)
 }
 
 // TransferLeadership asks a caught-up peer to take over. It is best effort and
@@ -370,8 +423,8 @@ func (r *Raft) TransferLeadership() {
 		return
 	}
 	var best uint64
-	for _, p := range r.order {
-		if pr := r.prs[p]; pr.active && (best == 0 || pr.match > r.prs[best].match) {
+	for _, p := range r.voters {
+		if pr := r.prs[p]; pr != nil && pr.active && (best == 0 || pr.match > r.prs[best].match) {
 			best = p
 		}
 	}
@@ -389,7 +442,9 @@ func (r *Raft) maybeFinishTransfer(from uint64) {
 
 // Step handles a message from a peer.
 func (r *Raft) Step(m Message) {
-	if m.To != r.cfg.ID || !slices.Contains(r.order, m.From) {
+	// Senders need not be members as far as this node knows: its configuration
+	// may be older than theirs (Raft thesis §4.1).
+	if m.To != r.cfg.ID || m.From == r.cfg.ID || m.From == 0 {
 		return
 	}
 	switch {
@@ -466,12 +521,21 @@ func (r *Raft) Step(m Message) {
 			r.handleSnapshot(m)
 		}
 	case MsgAppResp:
-		if r.role == Leader {
+		if r.role == Leader && r.prs[m.From] != nil {
 			r.handleAppendResp(m)
 		}
 	case MsgHeartbeatResp:
-		if r.role == Leader {
+		if r.role == Leader && r.prs[m.From] != nil {
 			r.handleHeartbeatResp(m)
+		}
+	case MsgReadIndex:
+		if r.role == Leader && r.prs[m.From] != nil {
+			r.leaderRead(pendingRead{id: m.ReadSeq, from: m.From, inc: m.Rejected})
+		}
+	case MsgReadIndexResp:
+		// An answer to an earlier life of this node could name an old point.
+		if r.role != Leader && m.Rejected == r.inc {
+			r.handleReadIndexResp(m)
 		}
 	case MsgTimeoutNow:
 		if r.role == Follower {
@@ -500,7 +564,7 @@ func (r *Raft) handleAppend(m Message) {
 	// a delayed, shorter append must not erase entries already acknowledged.
 	for i, e := range m.Entries {
 		if !r.log.matches(e.Index, e.Term) {
-			r.log.truncateAndAppend(m.Entries[i:])
+			r.append(m.Entries[i:])
 			break
 		}
 	}
@@ -517,18 +581,37 @@ func (r *Raft) handleSnapshot(m Message) {
 	case r.log.matches(m.LogIndex, m.LogTerm):
 		r.log.commitTo(m.LogIndex) // already have these entries
 	default:
+		members, err := DecodeMembership(m.Members, m.LogIndex)
+		if err != nil {
+			return
+		}
 		r.log.restore(m.LogIndex, m.LogTerm)
+		r.confs = []*Membership{members}
+		r.reconfigure()
 		r.restored = &SnapshotMeta{m.LogIndex, m.LogTerm}
 	}
 	resp.LogIndex = r.log.committed
 	r.sendAfter(resp)
 }
 
+func (r *Raft) handleReadIndexResp(m Message) {
+	// The leader has committed this entry, so if it is here too, so has this
+	// node. Knowing now saves waiting for the next heartbeat.
+	if r.log.matches(m.LogIndex, m.LogTerm) {
+		r.log.commitTo(m.LogIndex)
+	}
+	i := 0
+	for ; i < len(r.fwd) && r.fwd[i].seq <= m.ReadSeq; i++ {
+		r.waitApp = append(r.waitApp, pendingRead{id: r.fwd[i].id, index: m.LogIndex})
+	}
+	r.fwd = r.fwd[i:]
+}
+
 // ---- leader ----
 
 func (r *Raft) handleAppendResp(m Message) {
 	pr := r.prs[m.From]
-	pr.active = true
+	pr.active, pr.quiet = true, 0
 	if m.Reject {
 		if m.Rejected <= pr.match || (pr.state == probe && m.Rejected != pr.next-1) || pr.state == snapshot {
 			return // answers an append we have moved on from
@@ -568,7 +651,7 @@ func (r *Raft) handleAppendResp(m Message) {
 
 func (r *Raft) handleHeartbeatResp(m Message) {
 	pr := r.prs[m.From]
-	pr.active, pr.probeSent = true, false
+	pr.active, pr.quiet, pr.probeSent = true, 0, false
 	pr.readSeq = max(pr.readSeq, m.ReadSeq)
 	if pr.state == replicate && pr.match < r.log.last() {
 		// Something may have been lost. If the window is full open it by one,
@@ -582,12 +665,16 @@ func (r *Raft) handleHeartbeatResp(m Message) {
 	r.releaseReads()
 }
 
-// quorumValue returns the highest value reached by a majority, where mine is
+// quorumValue returns the highest value reached by a majority of voters, where mine is
 // this node's value and f gives the others'.
 func (r *Raft) quorumValue(mine uint64, f func(*progress) uint64) uint64 {
-	vals := append(make([]uint64, 0, len(r.cfg.Peers)), mine)
-	for _, pr := range r.prs {
-		vals = append(vals, f(pr))
+	vals := make([]uint64, 0, len(r.voters))
+	for _, id := range r.voters {
+		if id == r.cfg.ID {
+			vals = append(vals, mine)
+		} else {
+			vals = append(vals, f(r.prs[id]))
+		}
 	}
 	slices.Sort(vals)
 	return vals[len(vals)-r.quorum()]
@@ -600,8 +687,8 @@ func (r *Raft) maybeCommit() {
 	if t, ok := r.log.term(i); !ok || t != r.term || !r.log.commitTo(i) {
 		return
 	}
-	for _, id := range r.heldReads {
-		r.addRead(id)
+	for _, rd := range r.heldReads {
+		r.addRead(rd)
 	}
 	r.heldReads = nil
 }
@@ -610,7 +697,13 @@ func (r *Raft) releaseReads() {
 	confirmed := r.quorumValue(r.readSent, func(p *progress) uint64 { return p.readSeq })
 	i := 0
 	for ; i < len(r.reads) && r.reads[i].seq <= confirmed; i++ {
-		r.readyRds = append(r.readyRds, ReadState{ID: r.reads[i].id, Index: r.reads[i].index, OK: true})
+		rd := r.reads[i]
+		if rd.from == 0 {
+			r.readyRds = append(r.readyRds, ReadState{ID: rd.id, Index: rd.index, OK: true})
+			continue
+		}
+		t, _ := r.log.term(rd.index)
+		r.send(Message{Type: MsgReadIndexResp, To: rd.from, Term: r.term, ReadSeq: rd.id, Rejected: rd.inc, LogIndex: rd.index, LogTerm: t})
 	}
 	r.reads = r.reads[i:]
 }
@@ -644,7 +737,7 @@ func (r *Raft) sendAppend(to uint64, allowEmpty bool) bool {
 	if !ok {
 		pr.state, pr.snapIndex, pr.snapTicks = snapshot, r.log.applied, 0
 		t, _ := r.log.term(r.log.applied)
-		r.send(Message{Type: MsgSnap, To: to, Term: r.term, LogIndex: r.log.applied, LogTerm: t})
+		r.send(Message{Type: MsgSnap, To: to, Term: r.term, LogIndex: r.log.applied, LogTerm: t, Members: r.confs[0].Encode()})
 		return false
 	}
 	es := r.log.limited(prev, r.log.last(), r.cfg.MaxAppendBytes)
@@ -692,10 +785,14 @@ func (r *Raft) Ready() (Ready, bool) {
 			for r.sendAppend(p, false) {
 			}
 		}
+	} else if r.fwdSend && r.lead != 0 {
+		r.fwdSeq++
+		r.fwdSend = false
+		r.send(Message{Type: MsgReadIndex, To: r.lead, Term: r.term, ReadSeq: r.fwdSeq, Rejected: r.inc})
 	}
 	hs := HardState{r.term, r.vote}
 	unsaved := hs != r.saved || r.log.stable < r.log.last() || r.restored != nil
-	rd := Ready{Reads: r.readyRds}
+	rd := Ready{}
 	switch {
 	case r.saving:
 	case unsaved:
@@ -709,7 +806,15 @@ func (r *Raft) Ready() (Ready, bool) {
 		// A committed entry is safe on a majority, so it can be applied even
 		// if this node's own copy is not durable yet.
 		rd.Committed = r.log.slice(r.log.applied, r.log.committed)
+		r.waitApp = slices.DeleteFunc(r.waitApp, func(p pendingRead) bool {
+			if p.index > r.log.committed {
+				return false
+			}
+			r.readyRds = append(r.readyRds, ReadState{ID: p.id, Index: p.index, OK: true})
+			return true
+		})
 	}
+	rd.Reads = r.readyRds
 	rd.Messages = r.msgs
 	r.msgs, r.readyRds = nil, nil
 	return rd, len(rd.Messages)+len(rd.Committed)+len(rd.Reads) > 0 || rd.Save != nil
@@ -723,6 +828,9 @@ func (r *Raft) PendingSnapshot() *SnapshotMeta { return r.restored }
 func (r *Raft) Advance(rd Ready) {
 	if n := len(rd.Committed); n > 0 {
 		r.log.applied = rd.Committed[n-1].Index
+		for len(r.confs) > 1 && r.confs[1].Index <= r.log.applied {
+			r.confs = r.confs[1:]
+		}
 	}
 }
 
@@ -751,3 +859,9 @@ func (r *Raft) Compact(index uint64) SnapshotMeta {
 	r.log.compact(index)
 	return SnapshotMeta{r.log.offset, r.log.offsetTerm}
 }
+
+// LogBytes is the memory held by log entries.
+func (r *Raft) LogBytes() int { return r.log.bytes }
+
+// LogTail returns the index to compact to so that at most limit bytes remain.
+func (r *Raft) LogTail(limit int) uint64 { return r.log.tail(limit) }

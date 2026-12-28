@@ -3,7 +3,9 @@ package test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,12 +16,14 @@ import (
 	"time"
 
 	"github.com/varad-oss/distributed-kv/client"
+	"github.com/varad-oss/distributed-kv/internal/certs"
 )
 
 // procs runs the real binary, one process per node.
 type procs struct {
 	t     *testing.T
 	bin   string
+	args  []string // extra flags for every node
 	peers string
 	http  []string
 	dirs  []string
@@ -27,8 +31,8 @@ type procs struct {
 	logs  []*bytes.Buffer
 }
 
-func startProcs(t *testing.T, n int) *procs {
-	p := &procs{t: t, bin: filepath.Join(t.TempDir(), "dkv"), cmds: make([]*exec.Cmd, n), logs: make([]*bytes.Buffer, n)}
+func startProcs(t *testing.T, n int, args ...string) *procs {
+	p := &procs{t: t, args: args, bin: filepath.Join(t.TempDir(), "dkv"), cmds: make([]*exec.Cmd, n), logs: make([]*bytes.Buffer, n)}
 	if out, err := exec.Command("go", "build", "-o", p.bin, "../cmd/dkv").CombinedOutput(); err != nil {
 		t.Fatalf("build: %s", out)
 	}
@@ -54,7 +58,7 @@ func startProcs(t *testing.T, n int) *procs {
 }
 
 func (p *procs) start(i int) {
-	cmd := exec.Command(p.bin, "-id", fmt.Sprint(i+1), "-peers", p.peers, "-data", p.dirs[i], "-tick", "20ms")
+	cmd := exec.Command(p.bin, append([]string{"-id", fmt.Sprint(i + 1), "-peers", p.peers, "-data", p.dirs[i], "-tick", "20ms"}, p.args...)...)
 	if p.logs[i] == nil {
 		p.logs[i] = &bytes.Buffer{}
 	}
@@ -180,5 +184,72 @@ func TestOperations(t *testing.T) {
 	out, err = exec.Command(p.bin, "-id", fmt.Sprint(other+1), "-peers", p.peers, "-data", p.dirs[l]).CombinedOutput()
 	if err == nil || !bytes.Contains(out, []byte("belongs to")) {
 		t.Fatalf("started with another node's data: %v %s", err, out)
+	}
+}
+
+func TestTLSAndTokens(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := certs.Generate(dir, []string{"127.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	f := func(n string) string { return filepath.Join(dir, n) }
+	const reader, writer, admin = "reader-0123456789", "writer-0123456789", "admin-0123456789"
+	if err := os.WriteFile(f("tokens"), []byte("# test\nread "+reader+"\nwrite "+writer+"\nadmin "+admin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := startProcs(t, 3, "-tls-cert", f("node.pem"), "-tls-key", f("node-key.pem"), "-tls-ca", f("ca.pem"), "-tokens", f("tokens"))
+	pool, err := certs.Pool(f("ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := func(token string) *client.Client {
+		return client.NewWithConfig(client.Config{Endpoints: p.http, TLS: &tls.Config{RootCAs: pool}, Token: token})
+	}
+	// This also proves that the nodes accept each other's certificates.
+	if _, err := as(writer).Put(ctx(t, 20*time.Second), "k", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if it, err := as(reader).Get(ctx(t, 10*time.Second), "k"); err != nil || string(it.Value) != "v" {
+		t.Fatalf("read: %q %v", it.Value, err)
+	}
+	denied := func(what string, err error, code string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), code) {
+			t.Errorf("%s: got %v, want HTTP %s", what, err, code)
+		}
+	}
+	_, err = as("").Get(ctx(t, 10*time.Second), "k")
+	denied("read without a token", err, "401")
+	_, err = as("wrong-0123456789").Get(ctx(t, 10*time.Second), "k")
+	denied("read with an unknown token", err, "401")
+	_, err = as(reader).Put(ctx(t, 10*time.Second), "k", nil)
+	denied("write with a read token", err, "403")
+	_, err = as(writer).RemoveMember(ctx(t, 10*time.Second), 3)
+	denied("removing a node with a write token", err, "403")
+	if ms, err := as(admin).Members(ctx(t, 10*time.Second)); err != nil || len(ms) != 3 {
+		t.Errorf("members: %v %v", ms, err)
+	}
+
+	// A peer without a certificate from the CA is turned away.
+	raftAddr, _, _ := strings.Cut(strings.SplitN(p.peers, "=", 2)[1], "/")
+	other := t.TempDir()
+	if err := certs.Generate(other, []string{"127.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	stranger, err := tls.LoadX509KeyPair(filepath.Join(other, "node.pem"), filepath.Join(other, "node-key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, certs := range map[string][]tls.Certificate{"no": nil, "a foreign": {stranger}} {
+		c, err := tls.Dial("tcp", raftAddr, &tls.Config{RootCAs: pool, Certificates: certs})
+		if err == nil { // TLS 1.3 reports the refusal on the first read
+			c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			_, err = c.Read(make([]byte, 1))
+			c.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "certificate") {
+			t.Errorf("peer with %s certificate: %v", what, err)
+		}
 	}
 }

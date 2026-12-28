@@ -39,6 +39,7 @@ type cluster struct {
 	tune  func(*replica.Config)
 	mu    sync.Mutex
 	nodes map[uint64]*member
+	joins map[uint64]bool // started empty
 }
 
 type member struct {
@@ -57,7 +58,7 @@ func freeAddr(t *testing.T) string {
 }
 
 func newCluster(t *testing.T, n int, tune func(*replica.Config)) *cluster {
-	c := &cluster{t: t, raft: map[uint64]string{}, http: map[uint64]string{}, dirs: map[uint64]string{}, nodes: map[uint64]*member{}, tune: tune}
+	c := &cluster{t: t, raft: map[uint64]string{}, http: map[uint64]string{}, dirs: map[uint64]string{}, nodes: map[uint64]*member{}, joins: map[uint64]bool{}, tune: tune}
 	for i := uint64(1); i <= uint64(n); i++ {
 		c.raft[i], c.http[i], c.dirs[i] = freeAddr(t), freeAddr(t), t.TempDir()
 	}
@@ -75,18 +76,16 @@ func newCluster(t *testing.T, n int, tune func(*replica.Config)) *cluster {
 func (c *cluster) start(id uint64) {
 	c.t.Helper()
 	log := slog.New(slog.DiscardHandler)
-	peers := map[uint64]string{}
 	cfg := replica.Config{ID: id, FS: vfs.OS{}, Dir: c.dirs[id], Seed: rand.Uint64()}
 	for p, a := range c.raft {
-		cfg.Peers = append(cfg.Peers, p)
-		if p != id {
-			peers[p] = a
+		if !c.joins[id] && !c.joins[p] {
+			cfg.Members = append(cfg.Members, raft.Member{ID: p, Addr: server.JoinAddr(a, c.http[p])})
 		}
 	}
 	if c.tune != nil {
 		c.tune(&cfg)
 	}
-	tr, err := transport.Listen("test", id, c.raft[id], peers, log)
+	tr, err := transport.Listen(transport.Config{Cluster: "test", ID: id, Listen: c.raft[id], Advertise: c.raft[id], Log: log})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -95,7 +94,7 @@ func (c *cluster) start(id uint64) {
 		c.t.Fatal(err)
 	}
 	tr.Serve(node)
-	h := httptest.NewUnstartedServer(server.New(node, c.http, 2*time.Second, &metrics.Registry{}, log))
+	h := httptest.NewUnstartedServer(server.New(node, server.Options{Timeout: 2 * time.Second, Registry: &metrics.Registry{}, Log: log}))
 	h.Listener.Close()
 	if h.Listener, err = net.Listen("tcp", c.http[id]); err != nil {
 		c.t.Fatal(err)
@@ -155,12 +154,13 @@ func (c *cluster) isolate(id uint64, cut bool) {
 	}
 }
 
-func (c *cluster) client() *client.Client {
-	var eps []string
+func (c *cluster) client() *client.Client { return c.clientWith(client.Config{}) }
+
+func (c *cluster) clientWith(cfg client.Config) *client.Client {
 	for _, a := range c.http {
-		eps = append(eps, a)
+		cfg.Endpoints = append(cfg.Endpoints, a)
 	}
-	return client.New(eps...)
+	return client.NewWithConfig(cfg)
 }
 
 func ctx(t *testing.T, d time.Duration) context.Context {
@@ -235,12 +235,21 @@ func TestHTTPAPI(t *testing.T) {
 	if err != nil || len(items) != 1 || !more || items[0].Key != "a//b" {
 		t.Fatalf("scan: %v %v %v", items, more, err)
 	}
-	// Followers redirect, and http.Client follows, body included.
+	// Followers redirect writes, and http.Client follows, body included. They
+	// answer reads themselves.
 	for id, a := range c.http {
 		if id != l {
 			base = "http://" + a
 			expect(200, "PUT", "/v1/kv/via-follower", "x")
-			expect(200, "GET", "/v1/kv/via-follower", "")
+			noRedirect := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			resp, err := noRedirect.Get(base + "/v1/kv/via-follower")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("follower answered a read with %d", resp.StatusCode)
+			}
 		}
 	}
 	m, _ := expect(200, "GET", "/metrics", "")
@@ -275,7 +284,7 @@ func TestLinearizableUnderFaults(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cl := c.client()
+			cl := c.clientWith(client.Config{SpreadReads: w%2 == 0})
 			rng := rand.New(rand.NewPCG(uint64(w), 5))
 			seen := map[string]client.Item{}
 			for time.Since(start) < run {
@@ -429,5 +438,91 @@ func TestSnapshotCatchUp(t *testing.T) {
 	}
 	if n != 1600 {
 		t.Fatalf("replica holds %d keys, want 1600", n)
+	}
+}
+
+// Replace every original node, one after another, while clients write. At the
+// end only new nodes hold the data, and all of it must be there.
+func TestReplaceEveryNode(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3, func(cfg *replica.Config) {
+		cfg.Store = lsm.Options{MemtableSize: 32 << 10}
+		cfg.RetainEntries, cfg.FlushEntries, cfg.SegmentSize = 50, 200, 32<<10
+	})
+	for id := uint64(4); id <= 6; id++ {
+		c.raft[id], c.http[id], c.dirs[id], c.joins[id] = freeAddr(t), freeAddr(t), t.TempDir(), true
+	}
+	admin := c.client()
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	counts := make([]int, 32)
+	for w := range counts {
+		wg.Add(1)
+		cl := c.client()
+		go func() {
+			defer wg.Done()
+			for ; !stop.Load(); counts[w]++ {
+				if _, err := cl.Put(ctx(t, 20*time.Second), fmt.Sprintf("w%d-%d", w, counts[w]), []byte("x")); err != nil {
+					t.Errorf("write during replacement: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	// Enough history that a new node needs a snapshot, not just the log.
+	waitFor(t, "the log to be compacted", func() bool {
+		return c.nodes[1].node.Status().FirstLog > 1 && c.nodes[2].node.Status().FirstLog > 1 && c.nodes[3].node.Status().FirstLog > 1
+	})
+	for id := uint64(4); id <= 6; id++ {
+		old := id - 3
+		c.start(id)
+		if _, err := admin.AddMember(ctx(t, 20*time.Second), client.Member{ID: id, Raft: c.raft[id], HTTP: c.http[id]}); err != nil {
+			t.Fatalf("add %d: %v", id, err)
+		}
+		waitFor(t, fmt.Sprintf("node %d to become a voter", id), func() bool {
+			ms, err := admin.Members(ctx(t, 5*time.Second))
+			for _, m := range ms {
+				if err == nil && m.ID == id {
+					return !m.Learner
+				}
+			}
+			return false
+		})
+		if c.nodes[id].node.Status().FirstLog == 1 {
+			t.Errorf("node %d did not start from a snapshot", id)
+		}
+		// The promotion may still be committing, which refuses other changes.
+		waitFor(t, fmt.Sprintf("node %d to be removed", old), func() bool {
+			ms, err := admin.RemoveMember(ctx(t, 20*time.Second), old)
+			return err == nil && len(ms) == 3
+		})
+		c.kill(old)
+	}
+	stop.Store(true)
+	wg.Wait()
+	total := 0
+	for w, n := range counts {
+		total += n
+		for i := range n {
+			if _, err := admin.Get(ctx(t, 10*time.Second), fmt.Sprintf("w%d-%d", w, i)); err != nil {
+				t.Fatalf("w%d-%d: %v", w, i, err)
+			}
+		}
+	}
+	t.Logf("%d writes during three replacements, all present", total)
+	if total < 100 {
+		t.Errorf("only %d writes", total)
+	}
+	if _, err := admin.AddMember(ctx(t, 10*time.Second), client.Member{ID: 1, Raft: c.raft[1], HTTP: c.http[1]}); err == nil {
+		t.Error("the ID of a removed node was accepted again")
+	}
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
 	}
 }

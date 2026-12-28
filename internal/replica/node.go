@@ -155,6 +155,22 @@ func (n *Node) Propose(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 	}
 }
 
+// ChangeMembership adds or removes a node and waits until that is committed.
+func (n *Node) ChangeMembership(ctx context.Context, ch raft.Change) error {
+	res := make(chan error, 1)
+	if !n.post(func() { n.core.ChangeMembership(ch, func(_ kv.Result, err error) { res <- err }) }) {
+		return ErrNotLeader
+	}
+	select {
+	case err := <-res:
+		return err
+	case <-ctx.Done():
+		return errors.Join(ErrUnknown, ctx.Err())
+	case <-n.done:
+		return ErrUnknown
+	}
+}
+
 // Snapshot returns a view containing every write that completed before the
 // call. Reading from it is linearizable. The caller must close it.
 func (n *Node) Snapshot(ctx context.Context) (*lsm.Snapshot, error) {

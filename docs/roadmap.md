@@ -11,13 +11,12 @@ would come next.
 | 4 | Node, transport, API, client, commands | `internal/transport`, `server`, `client`, `cmd` | 3 | Real clusters stay linearizable through kills and partitions |
 | 5 | Measurement | `cmd/dkv-bench`, `scripts/bench.sh` | 4 | Reproducible numbers, including the original's |
 | 6 | Packaging and documentation | `Dockerfile`, `compose.yaml`, CI, `docs/` | 4 | A fresh clone starts a cluster with one command |
+| 7 | Membership changes, follower reads, TLS and tokens, log memory limit | `internal/raft/membership.go`, `certs`, `server/auth.go` | 1–6 | Simulated clusters stay linearizable while nodes join and leave under faults; every original node can be replaced during writes |
 
-## Next, in order of value
+## Next
 
-1. **Membership changes** (one server at a time), so a dead node can be replaced
-   without stopping the cluster.
-2. **TLS and authentication** between peers and for clients.
-3. **Follower reads**: a follower asks the leader for a read index and serves the
-   data itself, which spreads read load.
-4. **Sharding** over many Raft groups, the only way past one leader's throughput.
-   This is a different and much larger project.
+1. **Recovery from a lost majority**: a tool that forces a new membership from one
+   surviving node, stating what may be lost.
+2. **Backups**: export a snapshot and start a cluster from it.
+3. **Sharding** over many Raft groups, the only way past one leader's write
+   throughput. This is a different and much larger project.

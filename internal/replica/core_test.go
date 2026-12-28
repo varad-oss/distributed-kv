@@ -17,6 +17,7 @@ func (s *sink) SendSnapshot(m raft.Message, snap *lsm.Snapshot, done func(bool))
 	snap.Close()
 	s.sent = append(s.sent, m)
 }
+func (s *sink) SetMembers(*raft.Membership) {}
 func (s *sink) last(t raft.MsgType) *raft.Message {
 	for i := len(s.sent) - 1; i >= 0; i-- {
 		if s.sent[i].Type == t {
@@ -31,7 +32,7 @@ func open(t *testing.T, fs vfs.FS, peers int) (*Core, *sink) {
 	s := &sink{}
 	cfg := Config{ID: 1, FS: fs, Dir: "n", Store: lsm.Options{Inline: true}}
 	for i := 1; i <= peers; i++ {
-		cfg.Peers = append(cfg.Peers, uint64(i))
+		cfg.Members = append(cfg.Members, raft.Member{ID: uint64(i)})
 	}
 	c, err := Open(cfg, s)
 	if err != nil {
@@ -161,5 +162,46 @@ func TestStoreBehindLogIsRefused(t *testing.T) {
 	}
 	if _, err := Open(c.cfg, &sink{}); err == nil {
 		t.Fatal("opened with committed state missing")
+	}
+}
+
+// Large values must not make the retained log or the queue of uncommitted
+// proposals grow without bound.
+func TestMemoryIsBoundedByBytes(t *testing.T) {
+	c, _ := open(t, vfs.NewMemFS(), 1)
+	c.cfg.RetainBytes, c.cfg.MaxPendingBytes = 1<<20, 1<<20
+	for c.Status().Role != raft.Leader {
+		c.Tick()
+	}
+	process(t, c)
+	big := (&kv.Command{Op: kv.OpPut, Key: []byte("k"), Value: make([]byte, 100<<10)}).Encode()
+	peak := 0
+	for range 400 {
+		c.Propose(big, func(_ kv.Result, err error) {
+			if err != nil {
+				t.Error(err)
+			}
+		})
+		process(t, c)
+		peak = max(peak, c.raft.LogBytes())
+	}
+	// The part not yet flushed from the 16 MB memtable has to stay.
+	if peak > 20<<20 {
+		t.Fatalf("the log grew to %d bytes", peak)
+	}
+	refused := 0
+	for range 50 {
+		c.Propose(big, func(_ kv.Result, err error) {
+			if errors.Is(err, ErrOverloaded) {
+				refused++
+			}
+		})
+	}
+	if refused != 40 {
+		t.Fatalf("%d of 50 proposals refused, want 40", refused)
+	}
+	process(t, c)
+	if c.pending != 0 {
+		t.Fatalf("%d bytes still counted as pending", c.pending)
 	}
 }

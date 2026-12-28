@@ -34,6 +34,11 @@ var scenarios = map[string]func(uint64) Options{
 		o.Nodes, o.LossPct, o.DupPct, o.FaultMs = 5, 2, 2, 250
 		return o
 	},
+	"membership": func(s uint64) Options {
+		o := scenario(s)
+		o.LossPct, o.DupPct, o.FaultMs, o.ChurnMs = 2, 2, 600, 400
+		return o
+	},
 }
 
 // TestScenarios checks linearizability, recovery and convergence across seeds.
@@ -67,6 +72,10 @@ func TestScenarios(t *testing.T) {
 						sum.DiskFaults += r.DiskFaults
 						sum.Snapshots += r.Snapshots
 						sum.Elections += r.Elections
+						sum.Added += r.Added
+						sum.Promoted += r.Promoted
+						sum.Removed += r.Removed
+						sum.FollowerReads += r.FollowerReads
 						sum.Messages += r.Messages
 						sum.Dropped += r.Dropped
 					})
@@ -79,8 +88,8 @@ func TestScenarios(t *testing.T) {
 
 func TestDeterminism(t *testing.T) {
 	for seed := range uint64(10) {
-		a, errA := Run(scenarios["faults"](seed))
-		b, errB := Run(scenarios["faults"](seed))
+		a, errA := Run(scenarios["membership"](seed))
+		b, errB := Run(scenarios["membership"](seed))
 		if a != b || errA != nil || errB != nil {
 			t.Fatalf("seed %d differs between runs:\n%+v %v\n%+v %v", seed, a, errA, b, errB)
 		}

@@ -34,6 +34,7 @@ type Options struct {
 	LossPct  int   // chance that a message is dropped
 	DupPct   int   // chance that it is delivered twice
 	FaultMs  int64 // mean time between injected faults
+	ChurnMs  int64 // mean time between membership changes
 	LyingFS  bool  // disks acknowledge fsync without doing it
 	Trace    func(format string, args ...any)
 }
@@ -43,6 +44,7 @@ type Report struct {
 	Ops, Unknown, Retries                   int
 	Crashes, Partitions, Pauses, DiskFaults int
 	Snapshots, Elections                    int
+	Added, Promoted, Removed, FollowerReads int
 	Messages, Dropped                       int
 	Hash                                    uint64 // of the full history, to prove determinism
 }
@@ -73,6 +75,8 @@ type node struct {
 	dirty  bool          // a Process call is scheduled
 	armed  bool          // a disk fault is pending
 	period int64         // tick length; differs per node to model clock drift
+	joins  bool          // started empty, to be added to the running cluster
+	gone   bool          // removed and switched off for good
 }
 
 type world struct {
@@ -127,9 +131,7 @@ func Run(o Options) (rep Report, err error) {
 		}
 	}()
 	for i := 1; i <= o.Nodes; i++ {
-		n := &node{id: uint64(i), fs: vfs.NewMemFS(), period: 10*ms + w.rng.Int64N(ms)}
-		n.fs.IgnoreSyncs = o.LyingFS
-		w.nodes = append(w.nodes, n)
+		w.addNode()
 	}
 	for _, n := range w.nodes {
 		w.start(n)
@@ -141,6 +143,9 @@ func Run(o Options) (rep Report, err error) {
 	}
 	if o.FaultMs > 0 {
 		w.after(500*ms, w.injectFault)
+	}
+	if o.ChurnMs > 0 {
+		w.after(500*ms, w.churn)
 	}
 	w.runUntil(o.Duration * ms)
 
@@ -179,16 +184,26 @@ func Run(o Options) (rep Report, err error) {
 
 // ---- nodes ----
 
+func (w *world) addNode() *node {
+	n := &node{id: uint64(len(w.nodes) + 1), fs: vfs.NewMemFS(), period: 10*ms + w.rng.Int64N(ms)}
+	n.fs.IgnoreSyncs = w.o.LyingFS
+	w.nodes = append(w.nodes, n)
+	return n
+}
+
 func (w *world) start(n *node) {
-	ids := make([]uint64, len(w.nodes))
-	for i := range ids {
-		ids[i] = uint64(i + 1)
+	if n.gone {
+		return
+	}
+	var members []raft.Member // always as first configured, like real flags
+	for i := 1; i <= w.o.Nodes && !n.joins; i++ {
+		members = append(members, raft.Member{ID: uint64(i)})
 	}
 	// Tiny limits so that flushes, compactions, segment rollover, log
 	// truncation, snapshots and session eviction all happen constantly.
-	core, err := replica.Open(replica.Config{ID: n.id, Peers: ids, FS: n.fs, Dir: "n",
+	core, err := replica.Open(replica.Config{ID: n.id, Members: members, FS: n.fs, Dir: "n",
 		Store:         lsm.Options{Inline: true, MemtableSize: 3 << 10, BlockSize: 256, TableSize: 1 << 10, L1Size: 4 << 10, L0Compact: 2, BlockCacheSize: 8 << 10},
-		SnapshotTicks: 100, MaxAppendBytes: 300, MaxInflightApps: 4, RetainEntries: 20, FlushEntries: 60,
+		SnapshotTicks: 100, MaxAppendBytes: 300, MaxInflightApps: 4, RetainEntries: 20, RetainBytes: 3 << 10, FlushEntries: 60,
 		SegmentSize: 2 << 10, MaxSessions: 6, Seed: w.rng.Uint64()}, &network{w, n})
 	if err != nil {
 		if n.armed { // the injected disk fault hit during recovery
@@ -321,6 +336,8 @@ func (t *network) route(to uint64, deliver func(*node)) {
 	}
 }
 
+func (t *network) SetMembers(*raft.Membership) {}
+
 func (t *network) Send(m raft.Message) {
 	b := raft.AppendMessage(nil, &m)
 	t.route(m.To, func(dst *node) {
@@ -435,12 +452,77 @@ func (w *world) injectFault() {
 	}
 }
 
+// churn adds and removes nodes the way an operator would: a new node starts
+// empty with a new ID, and a removed one is switched off once that is certain,
+// if anybody remembers to.
+func (w *world) churn() {
+	if w.calm {
+		return
+	}
+	w.after(w.rng.Int64N(2*w.o.ChurnMs*ms)+1, w.churn)
+	l := w.leader()
+	if l == nil || l.paused > w.now {
+		return
+	}
+	voters := l.core.Status().Members.Voters()
+	if total := len(l.core.Status().Members.Members); total <= 2 || (total < 6 && w.rng.IntN(2) == 0) {
+		n := w.addNode()
+		n.joins = true
+		w.start(n)
+		l.core.ChangeMembership(raft.Change{Op: raft.AddLearner, Member: raft.Member{ID: n.id}}, func(_ kv.Result, err error) {
+			w.trace("adding node %d: %v", n.id, err)
+			if err == nil {
+				w.rep.Added++
+			} else if !errors.Is(err, replica.ErrUnknown) {
+				w.retire(n)
+			}
+		})
+	} else {
+		n := w.nodes[voters[w.rng.IntN(len(voters))]-1]
+		l.core.ChangeMembership(raft.Change{Op: raft.Remove, Member: raft.Member{ID: n.id}}, func(_ kv.Result, err error) {
+			w.trace("removing node %d: %v", n.id, err)
+			if err == nil {
+				w.rep.Removed++
+				if w.rng.IntN(2) == 0 {
+					w.retire(n)
+				}
+			}
+		})
+	}
+	w.kick(l)
+}
+
+func (w *world) retire(n *node) {
+	n.gone = true
+	if n.core != nil {
+		// Not at once: this may be running inside a call to some Core.
+		w.after(1, func() {
+			if n.core != nil {
+				w.crash(n)
+			}
+		})
+	}
+}
+
 func (w *world) checkConvergence() {
 	if w.err != nil {
 		return
 	}
+	l := w.leader()
+	if l == nil {
+		w.fail("no leader after healing")
+		return
+	}
 	var want []byte
-	for _, n := range w.nodes {
+	for _, m := range l.core.Status().Members.Members {
+		n := w.nodes[m.ID-1]
+		if m.Learner {
+			w.fail("node %d was never promoted", n.id)
+			return
+		}
+		if n.joins {
+			w.rep.Promoted++
+		}
 		if n.core == nil {
 			w.fail("node %d never came back", n.id)
 			return
@@ -455,8 +537,8 @@ func (w *world) checkConvergence() {
 		if want == nil {
 			want = buf.Bytes()
 		} else if !bytes.Equal(want, buf.Bytes()) {
-			w.fail("replicas 1 (applied %d) and %d (applied %d) hold different state after healing",
-				w.nodes[0].core.Status().Applied, n.id, n.core.Status().Applied)
+			w.fail("leader %d (applied %d) and node %d (applied %d) hold different state after healing",
+				l.id, l.core.Status().Applied, n.id, n.core.Status().Applied)
 		}
 	}
 }
@@ -593,6 +675,9 @@ func (c *client) try() {
 }
 
 func (c *client) read(n *node, key []byte, reply func(func())) {
+	if n.core.Status().Role != raft.Leader {
+		c.w.rep.FollowerReads++
+	}
 	s := n.core.DB().Snapshot()
 	defer s.Close()
 	it, ok, err := kv.Get(s, key)

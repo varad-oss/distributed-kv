@@ -96,6 +96,7 @@ baseline)
     done
     bench -keys "$KEYS" -clients 64 -value 4096 -name "write 4KB"
     for c in 1 64 256; do bench -keys "$KEYS" -clients $c -reads 100 -name "read"; done
+    bench -keys "$KEYS" -clients 256 -reads 100 -spread -name "read, all nodes"
     bench -keys "$KEYS" -clients 64 -reads 95 -name "95% read / 5% write"
     bench -keys "$KEYS" -clients 64 -reads 50 -name "50% read / 50% write"
     ps -o rss= -p "$(IFS=,; echo "${PIDS[*]}")" | awk '{printf "node RSS %.0f MB\n", $1/1024}'

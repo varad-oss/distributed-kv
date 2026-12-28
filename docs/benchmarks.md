@@ -29,6 +29,20 @@ Median of three runs, with the range of throughput.
 Writes are bound by fsync. Latency barely moves from 16 to 256 clients while
 throughput rises 15 times: that is group commit. Memory was about 300 to 380 MB per node.
 
+### After adding membership changes and follower reads
+
+These numbers are from before that work. Its own run is in
+[`results/after-membership.txt`](results/after-membership.txt), on a busier machine: 11,693
+writes/s and 95,967 reads/s at 256 clients. To tell a slowdown from noise, both versions were
+then run alternately three times. Reads at 256 clients were 88k, 91k and 100k before and
+89k, 92k and 98k after, so nothing was lost, but **background load alone moves reads by
+about 20%**. Take 90k to 113k as the range.
+
+Spreading reads over all three nodes gave 80k reads/s, less than the leader alone. With
+every node on one machine there is no spare CPU to gain, only an extra message to pay for.
+Whether it helps on separate machines was not measured. Memory was about 270 to 285 MB per
+node, against 300 to 380 MB before, now that the retained log is limited by size.
+
 ## Cost of replication
 
 One run with a single node:

@@ -7,6 +7,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,8 @@ type Item struct {
 
 // Client is safe for concurrent use.
 type Client struct {
+	cfg       Config
+	scheme    string
 	endpoints []string
 	http      *http.Client
 
@@ -54,11 +57,28 @@ type Client struct {
 
 type session struct{ id, seq uint64 }
 
-// New returns a client for a cluster given some or all nodes' host:port.
-func New(endpoints ...string) *Client {
+// Config configures a Client.
+type Config struct {
+	Endpoints []string    // some or all nodes' host:port
+	TLS       *tls.Config // if set, use https
+	Token     string      // if set, sent as a bearer token
+	// SpreadReads sends each read to a random endpoint instead of the leader.
+	// Reads are linearizable either way.
+	SpreadReads bool
+}
+
+// New returns a client for a cluster without TLS or tokens.
+func New(endpoints ...string) *Client { return NewWithConfig(Config{Endpoints: endpoints}) }
+
+// NewWithConfig returns a client. cfg.Endpoints must not be empty.
+func NewWithConfig(cfg Config) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.MaxIdleConnsPerHost = 256
-	return &Client{endpoints: endpoints, target: endpoints[0], http: &http.Client{
+	tr.MaxIdleConnsPerHost, tr.MaxIdleConns, tr.TLSClientConfig = 256, 0, cfg.TLS
+	scheme := "http://"
+	if cfg.TLS != nil {
+		scheme = "https://"
+	}
+	return &Client{cfg: cfg, scheme: scheme, endpoints: cfg.Endpoints, target: cfg.Endpoints[0], http: &http.Client{
 		Transport:     tr,
 		Timeout:       6 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -86,11 +106,17 @@ func (c *Client) do(ctx context.Context, method, path string, h http.Header, bod
 		c.mu.Lock()
 		target := c.target
 		c.mu.Unlock()
-		req, err := http.NewRequestWithContext(ctx, method, "http://"+target+path, bytes.NewReader(body))
+		if c.cfg.SpreadReads && method == http.MethodGet {
+			target = c.endpoints[rand.IntN(len(c.endpoints))]
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.scheme+target+path, bytes.NewReader(body))
 		if err != nil {
 			return r, maybe, err
 		}
 		req.Header = h.Clone()
+		if c.cfg.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+		}
 		resp, err := c.http.Do(req)
 		if err == nil {
 			r = response{code: resp.StatusCode, header: resp.Header}
@@ -258,4 +284,48 @@ func (c *Client) Scan(ctx context.Context, prefix, after string, limit int) (ite
 	}
 	err = json.Unmarshal(r.body, &b)
 	return b.Items, b.More, err
+}
+
+// Member is a node of the cluster.
+type Member struct {
+	ID      uint64 `json:"id"`
+	Raft    string `json:"raft"` // address for other nodes
+	HTTP    string `json:"http"` // address for clients
+	Learner bool   `json:"learner,omitempty"`
+}
+
+func (c *Client) membership(ctx context.Context, method, path string, body []byte) ([]Member, error) {
+	r, maybe, err := c.do(ctx, method, path, http.Header{}, body)
+	if err != nil {
+		if maybe && method != http.MethodGet {
+			return nil, errors.Join(ErrUnknownOutcome, err)
+		}
+		return nil, err
+	}
+	if r.code != http.StatusOK {
+		return nil, r.fail()
+	}
+	var b struct{ Members []Member }
+	err = json.Unmarshal(r.body, &b)
+	return b.Members, err
+}
+
+// Members lists the nodes of the cluster.
+func (c *Client) Members(ctx context.Context) ([]Member, error) {
+	return c.membership(ctx, http.MethodGet, "/v1/members", nil)
+}
+
+// AddMember adds a node that was started with -join. It gets a copy of the data
+// first and starts to vote once it has caught up.
+func (c *Client) AddMember(ctx context.Context, m Member) ([]Member, error) {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	return c.membership(ctx, http.MethodPost, "/v1/members", b)
+}
+
+// RemoveMember removes a node for good. Its ID cannot be used again.
+func (c *Client) RemoveMember(ctx context.Context, id uint64) ([]Member, error) {
+	return c.membership(ctx, http.MethodDelete, "/v1/members/"+strconv.FormatUint(id, 10), nil)
 }
