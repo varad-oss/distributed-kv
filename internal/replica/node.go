@@ -14,7 +14,7 @@ import (
 )
 
 // maxBatch bounds how many queued inputs are handled between two calls to
-// Process. Everything handled together shares one fsync.
+// Process.
 const maxBatch = 4096
 
 // Node runs a Core on its own goroutine with a real clock. Its methods are
@@ -22,6 +22,8 @@ const maxBatch = 4096
 type Node struct {
 	core   *Core
 	in     chan func()
+	saves  chan func() // log writes, run one at a time by their own goroutine
+	saved  chan func() // their completions
 	stop   chan struct{}
 	done   chan struct{}
 	once   sync.Once
@@ -35,10 +37,18 @@ func Start(cfg Config, tick time.Duration, net Transport) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{core: core, in: make(chan func(), maxBatch), stop: make(chan struct{}), done: make(chan struct{})}
+	n := &Node{core: core, in: make(chan func(), maxBatch), saves: make(chan func(), 1), saved: make(chan func(), 1), stop: make(chan struct{}), done: make(chan struct{})}
 	core.snapshotSent = func(to uint64, ok bool) {
 		n.post(func() { core.ReportSnapshot(to, ok) })
 	}
+	core.SetAsyncSave(func(save func() error, done func(error)) {
+		n.saves <- func() { err := save(); n.saved <- func() { done(err) } }
+	})
+	go func() {
+		for save := range n.saves {
+			save()
+		}
+	}()
 	n.publish()
 	go n.run(tick)
 	return n, nil
@@ -50,8 +60,17 @@ func (n *Node) run(tick time.Duration) {
 	defer close(n.done)
 	t := time.NewTicker(tick)
 	defer t.Stop()
+	defer func() {
+		if n.core.saving {
+			(<-n.saved)() // the log is in use until this arrives
+		}
+		close(n.saves)
+		n.core.Close()
+	}()
 	for n.err == nil {
 		select {
+		case fn := <-n.saved:
+			fn()
 		case fn := <-n.in:
 			fn()
 		case <-t.C:
@@ -59,7 +78,6 @@ func (n *Node) run(tick time.Duration) {
 			// late tick rather than a burst that would look like a timeout.
 			n.core.Tick()
 		case <-n.stop:
-			n.core.Close()
 			return
 		}
 	drain:
@@ -74,7 +92,6 @@ func (n *Node) run(tick time.Duration) {
 		n.err = n.core.Process()
 		n.publish()
 	}
-	n.core.Close()
 }
 
 // post queues fn for the node's goroutine, blocking while the queue is full.
@@ -99,11 +116,7 @@ func (n *Node) StepSnapshot(m raft.Message, r io.Reader) error {
 	}
 	res := make(chan error, 1)
 	if !n.post(func() {
-		err := n.core.StepSnapshot(m, in)
-		if err != nil {
-			n.err = err
-		}
-		res <- err
+		res <- n.core.StepSnapshot(m, in) // an error also resurfaces from Process
 	}) {
 		in.Abort()
 		return ErrUnknown

@@ -19,13 +19,11 @@ type disk struct {
 	entries []Entry
 }
 
-func (d *disk) save(rd Ready) {
+func (d *disk) save(rd *Save) {
 	if rd.Snapshot != nil {
 		d.base, d.entries = *rd.Snapshot, nil
 	}
-	if rd.SaveHard {
-		d.hard = rd.Hard
-	}
+	d.hard = rd.Hard
 	if len(rd.Entries) > 0 {
 		at := rd.Entries[0].Index - d.base.Index - 1
 		d.entries = append(append([]Entry(nil), d.entries[:at]...), rd.Entries...)
@@ -45,11 +43,13 @@ type cluster struct {
 	leaders map[uint64]uint64 // by term: Election Safety
 	reads   map[uint64]ReadState
 	seed    uint64
+	slow    func() bool      // if set and true, a save stays in progress
+	saving  map[uint64]*Save // by node
 }
 
 func newCluster(t testing.TB, size int, seed uint64) *cluster {
 	c := &cluster{t: t, n: map[uint64]*Raft{}, d: map[uint64]*disk{}, chosen: map[uint64]Entry{},
-		leaders: map[uint64]uint64{}, reads: map[uint64]ReadState{}, seed: seed}
+		leaders: map[uint64]uint64{}, reads: map[uint64]ReadState{}, seed: seed, saving: map[uint64]*Save{}}
 	for i := 1; i <= size; i++ {
 		c.ids = append(c.ids, uint64(i))
 	}
@@ -94,8 +94,12 @@ func (c *cluster) pump(id uint64) {
 			}
 		}
 		c.net = append(c.net, rd.Messages...)
-		c.d[id].save(rd)
-		c.net = append(c.net, rd.AfterSave...)
+		if rd.Save != nil {
+			c.saving[id] = rd.Save
+			if c.slow == nil || !c.slow() {
+				c.finishSave(id)
+			}
+		}
 		for _, e := range rd.Committed {
 			if p, ok := c.chosen[e.Index]; ok && (p.Term != e.Term || !bytes.Equal(p.Data, e.Data)) {
 				c.t.Fatalf("node %d applied %+v at %d, another applied %+v", id, e, e.Index, p)
@@ -106,6 +110,14 @@ func (c *cluster) pump(id uint64) {
 			c.reads[rs.ID] = rs
 		}
 		r.Advance(rd)
+	}
+}
+
+func (c *cluster) finishSave(id uint64) {
+	if s := c.saving[id]; s != nil {
+		delete(c.saving, id)
+		c.d[id].save(s)
+		c.net = append(c.net, c.n[id].Saved(s)...)
 	}
 }
 
@@ -186,6 +198,7 @@ func TestRandomFaults(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed, 99))
 			c := newCluster(t, 3+2*rng.IntN(2), seed*1000)
 			cut := map[uint64]bool{}
+			c.slow = func() bool { return rng.IntN(2) == 0 }
 			for i := 0; i < 6000; i++ {
 				id := c.ids[rng.IntN(len(c.ids))]
 				r := c.n[id]
@@ -193,6 +206,11 @@ func TestRandomFaults(t *testing.T) {
 				case x < 250:
 					if r != nil {
 						r.Tick()
+						c.pump(id)
+					}
+				case x < 350:
+					if r != nil {
+						c.finishSave(id)
 						c.pump(id)
 					}
 				case x < 900:
@@ -217,7 +235,11 @@ func TestRandomFaults(t *testing.T) {
 					if r == nil {
 						c.start(id)
 					} else {
-						c.n[id] = nil // crash: unsaved state is gone
+						c.n[id] = nil // crash: unsaved state is gone, or not quite
+						if s := c.saving[id]; s != nil && rng.IntN(2) == 0 {
+							c.d[id].save(s)
+						}
+						delete(c.saving, id)
 					}
 				case x < 980:
 					cut[id] = !cut[id]
@@ -230,13 +252,19 @@ func TestRandomFaults(t *testing.T) {
 					if r != nil {
 						b := r.Compact(r.log.applied)
 						d := c.d[id]
-						if b.Index > d.base.Index {
+						if b.Index > d.base.Index && c.saving[id] == nil {
 							d.entries, d.base = append([]Entry(nil), d.entries[b.Index-d.base.Index:]...), b
 						}
 					}
 				}
 			}
 			// Liveness: once faults stop, everyone converges.
+			c.slow = nil
+			for _, id := range c.ids {
+				if c.n[id] != nil {
+					c.finishSave(id)
+				}
+			}
 			for _, id := range c.ids {
 				if c.n[id] == nil {
 					c.start(id)
@@ -301,7 +329,8 @@ func TestOneVotePerTerm(t *testing.T) {
 	r.Step(Message{Type: MsgHeartbeat, From: 2, To: 1, Term: 1})
 	r.Step(Message{Type: MsgVote, From: 3, To: 1, Term: 1, LogIndex: 9, LogTerm: 9})
 	rd, _ := r.Ready()
-	if m := rd.AfterSave[len(rd.AfterSave)-1]; m.Type != MsgVoteResp || !m.Reject {
+	after := r.Saved(rd.Save)
+	if m := after[len(after)-1]; m.Type != MsgVoteResp || !m.Reject {
 		t.Fatalf("second vote in one term: %+v", m)
 	}
 }
@@ -317,7 +346,7 @@ func TestFigure8(t *testing.T) {
 	r.campaign(false, true)
 	r.Step(Message{Type: MsgVoteResp, From: 2, To: 1, Term: 4})
 	rd, _ := r.Ready()
-	r.Advance(rd)
+	r.Saved(rd.Save)
 	r.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: 4, LogIndex: 1})
 	if r.log.committed != 0 {
 		t.Fatal("committed an entry from an earlier term by counting replicas")
@@ -338,6 +367,27 @@ func TestDelayedAppendDoesNotTruncate(t *testing.T) {
 	r.Step(Message{Type: MsgApp, From: 1, To: 2, Term: 1, Entries: es[:1]})
 	if r.log.last() != 3 {
 		t.Fatalf("log shrank to %d", r.log.last())
+	}
+}
+
+// While a save is in progress the log it came from can be overwritten. Its
+// completion must not mark the replacement entries durable.
+func TestSaveOvertakenByConflict(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	r := c.n[2]
+	r.Step(Message{Type: MsgApp, From: 1, To: 2, Term: 1, Entries: []Entry{{1, 1, nil}, {2, 1, nil}, {3, 1, nil}}})
+	rd, _ := r.Ready()
+	r.Step(Message{Type: MsgApp, From: 3, To: 2, Term: 2, LogIndex: 1, LogTerm: 1, Entries: []Entry{{2, 2, nil}, {3, 2, nil}}})
+	if _, more := r.Ready(); more {
+		t.Fatal("second save issued, or reply sent, while the first is in progress")
+	}
+	r.Saved(rd.Save)
+	if r.log.stable != 1 {
+		t.Fatalf("stable = %d, want 1", r.log.stable)
+	}
+	rd, _ = r.Ready()
+	if rd.Save == nil || len(rd.Save.Entries) != 2 || rd.Save.Entries[0].Term != 2 {
+		t.Fatalf("next save: %+v", rd.Save)
 	}
 }
 

@@ -198,6 +198,20 @@ func (w *world) start(n *node) {
 		w.fail("node %d failed to recover: %v", n.id, err)
 		return
 	}
+	gen := n.gen
+	core.SetAsyncSave(func(save func() error, done func(error)) {
+		d := w.rng.Int64N(500)
+		if w.rng.IntN(10) == 0 {
+			d = w.rng.Int64N(60 * ms) // a slow disk
+		}
+		w.after(d, func() {
+			if n.gen != gen {
+				return // crashed before the write
+			}
+			done(save())
+			w.kick(n)
+		})
+	})
 	n.core = core
 	w.trace("node %d up: %+v", n.id, core.Status())
 	w.tick(n, n.gen)
