@@ -23,7 +23,7 @@ type mutation struct{ name, file, old, new string }
 
 var mutations = []mutation{
 	{"acknowledge writes before they commit", "internal/replica/core.go",
-		"	c.waiting[index] = waiter{term, done}\n", "	done(kv.Result{Version: index}, nil)\n	_ = term\n"},
+		"	c.waiting[index] = waiter{term, len(cmd), done}\n	c.pending += len(cmd)\n", "	done(kv.Result{Version: index}, nil)\n	_ = term\n"},
 	{"serve reads without confirming leadership", "internal/replica/core.go",
 		"	c.nextRead++\n", "	if c.raft.Status().Role == raft.Leader {\n		done(nil)\n		return\n	}\n	c.nextRead++\n"},
 	{"read before the first commit of a term", "internal/raft/raft.go",
