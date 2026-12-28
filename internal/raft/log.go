@@ -1,137 +1,120 @@
 package raft
 
-import (
-	"fmt"
-	"sync"
-)
+import "fmt"
 
-// RaftLog manages the log entries for the Raft node.
-type RaftLog struct {
-	mu      sync.RWMutex
-	entries []LogEntry
-	
-	// Information about the last snapshot
-	lastSnapshotIndex uint64
-	lastSnapshotTerm  uint64
+// raftLog is the in-memory log. Entries before offset have been compacted.
+//
+//	offset <= applied <= committed <= last,  offset <= stable <= last
+type raftLog struct {
+	offset     uint64 // index preceding entries[0]
+	offsetTerm uint64
+	entries    []Entry
+	stable     uint64 // last index known durable on this node
+	committed  uint64
+	applied    uint64
 }
 
-// NewRaftLog creates a new empty Raft log.
-func NewRaftLog() *RaftLog {
-	return &RaftLog{
-		entries:           []LogEntry{},
-		lastSnapshotIndex: 0,
-		lastSnapshotTerm:  0,
+func (l *raftLog) last() uint64 { return l.offset + uint64(len(l.entries)) }
+
+// term returns the term of entry i, or false if i is outside the log.
+func (l *raftLog) term(i uint64) (uint64, bool) {
+	switch {
+	case i == l.offset:
+		return l.offsetTerm, true
+	case i < l.offset || i > l.last():
+		return 0, false
 	}
+	return l.entries[i-l.offset-1].Term, true
 }
 
-// Append adds entries to the log.
-func (l *RaftLog) Append(entries ...LogEntry) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *raftLog) lastTerm() uint64 { t, _ := l.term(l.last()); return t }
+
+func (l *raftLog) matches(index, term uint64) bool {
+	t, ok := l.term(index)
+	return ok && t == term
+}
+
+// slice returns entries (lo, hi]. The result aliases the log but is safe to
+// retain: append never writes over existing slots (see truncateAndAppend).
+func (l *raftLog) slice(lo, hi uint64) []Entry {
+	if lo >= hi {
+		return nil
+	}
+	a, b := lo-l.offset, hi-l.offset
+	return l.entries[a:b:b]
+}
+
+// limited returns entries after lo, up to about maxBytes but at least one.
+func (l *raftLog) limited(lo, hi uint64, maxBytes int) []Entry {
+	es := l.slice(lo, hi)
+	size := 0
+	for i := range es {
+		if size += len(es[i].Data) + 16; size > maxBytes && i > 0 {
+			return es[:i:i]
+		}
+	}
+	return es
+}
+
+// truncateAndAppend makes entries follow index entries[0].Index-1, dropping
+// whatever was there.
+func (l *raftLog) truncateAndAppend(entries []Entry) {
+	at := entries[0].Index - 1
+	if at < l.committed && at < l.last() {
+		panic(fmt.Sprintf("raft: truncating to %d below committed %d", at, l.committed))
+	}
+	if at < l.last() {
+		// Messages in flight alias the old array, so do not overwrite it.
+		kept := l.entries[:at-l.offset]
+		l.entries = append(make([]Entry, 0, len(kept)+len(entries)), kept...)
+		l.stable = min(l.stable, at)
+	}
 	l.entries = append(l.entries, entries...)
 }
 
-// GetEntry returns the entry at the given index.
-// Returns an error if the index has been compacted or doesn't exist.
-func (l *RaftLog) GetEntry(index uint64) (LogEntry, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	if index < l.lastSnapshotIndex {
-		return LogEntry{}, fmt.Errorf("index %d compacted", index)
+func (l *raftLog) commitTo(i uint64) bool {
+	if i <= l.committed {
+		return false
 	}
-	if index == l.lastSnapshotIndex {
-		return LogEntry{Index: l.lastSnapshotIndex, Term: l.lastSnapshotTerm}, nil
+	if i > l.last() {
+		panic(fmt.Sprintf("raft: commit %d past last entry %d", i, l.last()))
 	}
-	if index > l.lastIndex() {
-		return LogEntry{}, fmt.Errorf("index %d out of bounds", index)
-	}
-
-	return l.entries[index-l.lastSnapshotIndex-1], nil
+	l.committed = i
+	return true
 }
 
-// GetEntries returns all entries from the given index to the end of the log.
-func (l *RaftLog) GetEntries(from uint64) []LogEntry {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	if from <= l.lastSnapshotIndex {
-		from = l.lastSnapshotIndex + 1
-	}
-	
-	lastIndex := l.lastIndex()
-	if from > lastIndex {
-		return nil
-	}
-
-	start := from - l.lastSnapshotIndex - 1
-	// return a copy to prevent mutation
-	res := make([]LogEntry, len(l.entries[start:]))
-	copy(res, l.entries[start:])
-	return res
+// upToDate reports whether a log ending at (index, term) is at least as
+// complete as this one (Raft §5.4.1).
+func (l *raftLog) upToDate(index, term uint64) bool {
+	lt := l.lastTerm()
+	return term > lt || (term == lt && index >= l.last())
 }
 
-// LastIndex returns the index of the last entry in the log.
-func (l *RaftLog) LastIndex() uint64 {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.lastIndex()
-}
-
-func (l *RaftLog) lastIndex() uint64 {
-	if len(l.entries) == 0 {
-		return l.lastSnapshotIndex
+// lastWithTermAtMost returns the highest index <= i whose term is <= term. It
+// lets either side skip a whole run of conflicting terms per round trip.
+func (l *raftLog) lastWithTermAtMost(i, term uint64) (index, t uint64) {
+	for i = min(i, l.last()); i > l.offset; i-- {
+		if t, _ := l.term(i); t <= term {
+			return i, t
+		}
 	}
-	return l.entries[len(l.entries)-1].Index
+	return l.offset, l.offsetTerm
 }
 
-// LastTerm returns the term of the last entry in the log.
-func (l *RaftLog) LastTerm() uint64 {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	
-	if len(l.entries) == 0 {
-		return l.lastSnapshotTerm
-	}
-	return l.entries[len(l.entries)-1].Term
-}
-
-// TruncateAfter removes all entries starting from the given index.
-func (l *RaftLog) TruncateAfter(index uint64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if index <= l.lastSnapshotIndex {
-		l.entries = []LogEntry{}
+func (l *raftLog) compact(i uint64) {
+	if i <= l.offset {
 		return
 	}
-	if index > l.lastIndex() {
+	i = min(i, l.applied, l.stable)
+	t, ok := l.term(i)
+	if !ok || i <= l.offset {
 		return
 	}
-
-	sliceIndex := index - l.lastSnapshotIndex - 1
-	l.entries = l.entries[:sliceIndex]
+	// Copy so the compacted prefix can be collected.
+	l.entries = append([]Entry(nil), l.entries[i-l.offset:]...)
+	l.offset, l.offsetTerm = i, t
 }
 
-// TruncateBefore removes all entries up to and including the given index.
-// Used for log compaction.
-func (l *RaftLog) TruncateBefore(index uint64, term uint64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if index <= l.lastSnapshotIndex {
-		return
-	}
-	
-	if index >= l.lastIndex() {
-		l.entries = []LogEntry{}
-	} else {
-		sliceIndex := index - l.lastSnapshotIndex
-		remaining := make([]LogEntry, len(l.entries[sliceIndex:]))
-		copy(remaining, l.entries[sliceIndex:])
-		l.entries = remaining
-	}
-
-	l.lastSnapshotIndex = index
-	l.lastSnapshotTerm = term
+func (l *raftLog) restore(index, term uint64) {
+	*l = raftLog{offset: index, offsetTerm: term, stable: index, committed: index, applied: index}
 }

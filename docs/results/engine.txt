@@ -1,0 +1,9 @@
+BenchmarkApply-10    	 1973562	       544.7 ns/op	 257.04 MB/s
+BenchmarkApply-10    	 2062142	       792.6 ns/op	 176.64 MB/s
+BenchmarkApply-10    	 2057718	       801.8 ns/op	 174.60 MB/s
+BenchmarkGet/hit-10  	 2464123	       503.7 ns/op
+BenchmarkGet/hit-10  	 2354553	       513.2 ns/op
+BenchmarkGet/hit-10  	 2325102	       518.1 ns/op
+BenchmarkGet/miss-10 	 4223761	       285.6 ns/op
+BenchmarkGet/miss-10 	 4233562	       283.6 ns/op
+BenchmarkGet/miss-10 	 4220901	       284.9 ns/op
