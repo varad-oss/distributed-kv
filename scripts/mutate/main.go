@@ -85,7 +85,7 @@ func main() {
 	defer os.RemoveAll(tmp)
 
 	// A failing baseline would make every mutation look caught.
-	base := exec.Command("go", "test", "./internal/raft", "./internal/wal", "./internal/lsm", "./internal/sim", "-failfast")
+	base := exec.Command("go", "test", "./internal/raft", "./internal/wal", "./internal/lsm", "./internal/kv", "./internal/replica", "./internal/sim", "-failfast")
 	if out, err := base.CombinedOutput(); err != nil {
 		check(fmt.Errorf("tests fail without any mutation:\n%s", out))
 	}
@@ -125,7 +125,7 @@ func main() {
 			var by []string
 			for _, tc := range []struct{ label, pkg, args string }{
 				{"simulator", "./internal/sim", fmt.Sprintf("-run=TestScenarios -failfast -seeds=%d", *seeds)},
-				{"unit tests", "./internal/raft ./internal/wal ./internal/lsm", "-failfast"},
+				{"unit tests", "./internal/raft ./internal/wal ./internal/lsm ./internal/kv ./internal/replica", "-failfast"},
 			} {
 				args := append([]string{"test", "-overlay", cfg}, strings.Fields(tc.pkg)...)
 				if exec.Command("go", append(args, strings.Fields(tc.args)...)...).Run() != nil {
