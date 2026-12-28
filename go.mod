@@ -1,3 +1,3 @@
-module github.com/varad/distributed-kv
+module github.com/varad-oss/distributed-kv
 
-go 1.26.6
+go 1.26

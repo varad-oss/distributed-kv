@@ -1,94 +1,173 @@
+// Package raft implements the Raft consensus algorithm as a pure state machine.
+//
+// It performs no I/O, starts no goroutines and never reads a clock. Inputs
+// arrive through Tick, Step, Propose and ReadIndex; outputs are collected with
+// Ready. The caller persists, sends and applies what Ready returns, then calls
+// Advance. Given the same inputs and seed it always behaves identically, which
+// is what makes the deterministic simulator in internal/sim possible.
 package raft
 
-// NodeState represents the state of a Raft node
-type NodeState int
-
-const (
-	Follower NodeState = iota
-	Candidate
-	Leader
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
 )
 
-func (s NodeState) String() string {
-	switch s {
-	case Follower:
-		return "Follower"
-	case Candidate:
-		return "Candidate"
-	case Leader:
-		return "Leader"
-	default:
-		return "Unknown"
-	}
+// Entry is one slot of the replicated log. Empty Data marks the no-op a new
+// leader appends to commit entries from earlier terms.
+type Entry struct {
+	Index uint64
+	Term  uint64
+	Data  []byte
 }
 
-// LogEntry represents a single entry in the Raft log
-type LogEntry struct {
-	Term    uint64
-	Index   uint64
-	Command []byte
-}
-
-// AppendEntriesRequest represents an RPC to append entries to the log
-type AppendEntriesRequest struct {
-	Term         uint64
-	LeaderID     string
-	PrevLogIndex uint64
-	PrevLogTerm  uint64
-	Entries      []LogEntry
-	LeaderCommit uint64
-}
-
-// AppendEntriesResponse is the response to an AppendEntriesRequest
-type AppendEntriesResponse struct {
-	Term    uint64
-	Success bool
-}
-
-// RequestVoteRequest represents an RPC to request a vote
-type RequestVoteRequest struct {
-	Term         uint64
-	CandidateID  string
-	LastLogIndex uint64
-	LastLogTerm  uint64
-}
-
-// RequestVoteResponse is the response to a RequestVoteRequest
-type RequestVoteResponse struct {
-	Term        uint64
-	VoteGranted bool
-}
-
-// InstallSnapshotRequest represents an RPC to install a snapshot
-type InstallSnapshotRequest struct {
-	Term              uint64
-	LeaderID          string
-	LastIncludedIndex uint64
-	LastIncludedTerm  uint64
-	Data              []byte
-}
-
-// InstallSnapshotResponse is the response to an InstallSnapshotRequest
-type InstallSnapshotResponse struct {
+// HardState must be durable before any message that depends on it is sent.
+type HardState struct {
 	Term uint64
+	Vote uint64 // 0 means no vote
 }
 
-// Transport represents the interface for network communication
-type Transport interface {
-	SendAppendEntries(target string, req *AppendEntriesRequest) (*AppendEntriesResponse, error)
-	SendRequestVote(target string, req *RequestVoteRequest) (*RequestVoteResponse, error)
-	SendInstallSnapshot(target string, req *InstallSnapshotRequest) (*InstallSnapshotResponse, error)
+// MsgType identifies a message.
+type MsgType uint8
+
+const (
+	MsgPreVote MsgType = iota + 1
+	MsgPreVoteResp
+	MsgVote
+	MsgVoteResp
+	MsgApp
+	MsgAppResp
+	MsgHeartbeat
+	MsgHeartbeatResp
+	MsgSnap
+	MsgTimeoutNow
+	msgEnd
+)
+
+func (t MsgType) String() string {
+	names := [...]string{"?", "PreVote", "PreVoteResp", "Vote", "VoteResp", "App", "AppResp", "Heartbeat", "HeartbeatResp", "Snap", "TimeoutNow"}
+	if int(t) < len(names) {
+		return names[t]
+	}
+	return "?"
 }
 
-// StateMachine represents the interface for the key-value store state machine
-type StateMachine interface {
-	Apply(command []byte) ([]byte, error)
-	Snapshot() ([]byte, error)
-	Restore(data []byte) error
+// Message is exchanged between peers. Fields are used as follows:
+//
+//	PreVote/Vote   LogIndex, LogTerm: the candidate's last entry
+//	App            LogIndex, LogTerm: the entry preceding Entries
+//	AppResp        LogIndex: highest matching index, or if Reject a hint
+//	               (LogIndex, LogTerm) with Rejected naming the refused index
+//	Heartbeat*     ReadSeq: read round being confirmed
+//	Snap           LogIndex, LogTerm: position of the snapshot; its contents
+//	               travel separately
+type Message struct {
+	Type     MsgType
+	From, To uint64
+	Term     uint64
+	LogIndex uint64
+	LogTerm  uint64
+	Commit   uint64
+	Rejected uint64
+	ReadSeq  uint64
+	Reject   bool
+	Force    bool // vote requested by leadership transfer: ignore the lease
+	Entries  []Entry
 }
 
-// ApplyResult is used to notify clients when their proposed command has been applied
-type ApplyResult struct {
-	Result []byte
-	Error  error
+// AppendEntry encodes e onto b.
+func AppendEntry(b []byte, e Entry) []byte {
+	b = binary.AppendUvarint(b, e.Index)
+	b = binary.AppendUvarint(b, e.Term)
+	b = binary.AppendUvarint(b, uint64(len(e.Data)))
+	return append(b, e.Data...)
+}
+
+// ErrDecode reports a malformed message or entry.
+var ErrDecode = errors.New("raft: malformed encoding")
+
+// Decoder reads the varint-based encodings of this package. After the first
+// error every read returns zero and Err is set.
+type Decoder struct {
+	B   []byte
+	Err error
+}
+
+func (d *Decoder) Uvarint() uint64 {
+	v, n := binary.Uvarint(d.B)
+	if n <= 0 {
+		d.Err, d.B = ErrDecode, nil
+		return 0
+	}
+	d.B = d.B[n:]
+	return v
+}
+
+// Bytes returns a length-prefixed field aliasing the input, nil if empty.
+func (d *Decoder) Bytes() []byte {
+	n := d.Uvarint()
+	if n > uint64(len(d.B)) {
+		d.Err, d.B = ErrDecode, nil
+		return nil
+	}
+	if n == 0 {
+		return nil
+	}
+	b := d.B[:n:n]
+	d.B = d.B[n:]
+	return b
+}
+
+func (d *Decoder) Entry() Entry {
+	return Entry{Index: d.Uvarint(), Term: d.Uvarint(), Data: d.Bytes()}
+}
+
+// AppendMessage encodes m onto b.
+func AppendMessage(b []byte, m *Message) []byte {
+	var flags byte
+	if m.Reject {
+		flags |= 1
+	}
+	if m.Force {
+		flags |= 2
+	}
+	b = append(b, byte(m.Type), flags)
+	for _, v := range [...]uint64{m.From, m.To, m.Term, m.LogIndex, m.LogTerm, m.Commit, m.Rejected, m.ReadSeq, uint64(len(m.Entries))} {
+		b = binary.AppendUvarint(b, v)
+	}
+	for _, e := range m.Entries {
+		b = AppendEntry(b, e)
+	}
+	return b
+}
+
+// DecodeMessage decodes one message. Entry data aliases b.
+func DecodeMessage(b []byte) (Message, error) {
+	var m Message
+	if len(b) < 2 || b[0] == 0 || b[0] >= byte(msgEnd) || b[1] > 3 {
+		return m, ErrDecode
+	}
+	m.Type, m.Reject, m.Force = MsgType(b[0]), b[1]&1 != 0, b[1]&2 != 0
+	d := &Decoder{B: b[2:]}
+	for _, p := range [...]*uint64{&m.From, &m.To, &m.Term, &m.LogIndex, &m.LogTerm, &m.Commit, &m.Rejected, &m.ReadSeq} {
+		*p = d.Uvarint()
+	}
+	n := d.Uvarint()
+	if n > uint64(len(d.B)) { // an entry takes at least three bytes
+		return m, ErrDecode
+	}
+	if n > 0 {
+		m.Entries = make([]Entry, 0, n)
+	}
+	for i := uint64(0); i < n && d.Err == nil; i++ {
+		e := d.Entry()
+		if e.Index != m.LogIndex+1+i {
+			return m, fmt.Errorf("%w: non-contiguous entries", ErrDecode)
+		}
+		m.Entries = append(m.Entries, e)
+	}
+	if d.Err == nil && len(d.B) != 0 {
+		return m, fmt.Errorf("%w: trailing bytes", ErrDecode)
+	}
+	return m, d.Err
 }
