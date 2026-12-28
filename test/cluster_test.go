@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -48,13 +49,47 @@ type member struct {
 	http *httptest.Server
 }
 
+var lastPort atomic.Int64
+
+func init() { lastPort.Store(20000 + rand.Int64N(10000)) }
+
+// freeAddr returns an address that stays free until a node listens on it, also
+// while that node restarts. A port chosen by the system would not: it could be
+// given to an outgoing connection of another test in the meantime. Those use
+// ports from 32768 on Linux and 49152 on macOS, so stay below, and never hand
+// out the same port twice.
 func freeAddr(t *testing.T) string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for {
+		port := lastPort.Add(1)
+		if port >= 32768 {
+			t.Fatal("no free port")
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		// Dial rather than listen: see retryBusy.
+		c, err := net.Dial("tcp", addr)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return addr
+		}
+		if err == nil {
+			c.Close()
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
+}
+
+// retryBusy calls listen until the port is free. Other tests start processes,
+// and between fork and exec a child holds a copy of every open socket, so the
+// port of a listener that was just closed can stay busy for a moment.
+func retryBusy[T any](t *testing.T, listen func() (T, error)) T {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		l, err := listen()
+		if err == nil {
+			return l
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
 }
 
 func newCluster(t *testing.T, n int, tune func(*replica.Config)) *cluster {
@@ -85,10 +120,9 @@ func (c *cluster) start(id uint64) {
 	if c.tune != nil {
 		c.tune(&cfg)
 	}
-	tr, err := transport.Listen(transport.Config{Cluster: "test", ID: id, Listen: c.raft[id], Advertise: c.raft[id], Log: log})
-	if err != nil {
-		c.t.Fatal(err)
-	}
+	tr := retryBusy(c.t, func() (*transport.TCP, error) {
+		return transport.Listen(transport.Config{Cluster: "test", ID: id, Listen: c.raft[id], Advertise: c.raft[id], Log: log})
+	})
 	node, err := replica.Start(cfg, 20*time.Millisecond, tr)
 	if err != nil {
 		c.t.Fatal(err)
@@ -96,9 +130,7 @@ func (c *cluster) start(id uint64) {
 	tr.Serve(node)
 	h := httptest.NewUnstartedServer(server.New(node, server.Options{Timeout: 2 * time.Second, Registry: &metrics.Registry{}, Log: log}))
 	h.Listener.Close()
-	if h.Listener, err = net.Listen("tcp", c.http[id]); err != nil {
-		c.t.Fatal(err)
-	}
+	h.Listener = retryBusy(c.t, func() (net.Listener, error) { return net.Listen("tcp", c.http[id]) })
 	h.Start()
 	c.mu.Lock()
 	defer c.mu.Unlock()
