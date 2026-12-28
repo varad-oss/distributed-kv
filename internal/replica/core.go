@@ -109,6 +109,12 @@ type Core struct {
 	// snapshotSent receives the outcome of SendSnapshot. It defaults to
 	// ReportSnapshot; Node redirects it to its own goroutine.
 	snapshotSent func(to uint64, ok bool)
+
+	// startSave, if set, runs save elsewhere and arranges for done to be
+	// called with its result back on the Core's goroutine. If nil, saves
+	// happen inline.
+	startSave func(save func() error, done func(error))
+	saving    bool // the log belongs to a running save
 }
 
 // Open recovers a replica from cfg.Dir.
@@ -171,26 +177,25 @@ func (c *Core) Step(m raft.Message) {
 	}
 }
 
-// StepSnapshot handles a snapshot message whose contents were staged as in. It
-// processes outstanding work before and after so that in is either installed or
-// discarded on return.
+// StepSnapshot handles a snapshot message whose contents were staged as in, and
+// takes ownership of in. If a save is in progress installation waits for it.
 func (c *Core) StepSnapshot(m raft.Message, in *lsm.Ingest) error {
-	if err := c.Process(); err != nil {
-		in.Abort()
-		return err
-	}
-	if m.Type != raft.MsgSnap || in.Pos != (lsm.Position{Index: m.LogIndex, Term: m.LogTerm}) {
+	meta := raft.SnapshotMeta(in.Pos)
+	if m.Type != raft.MsgSnap || meta != (raft.SnapshotMeta{Index: m.LogIndex, Term: m.LogTerm}) {
 		in.Abort()
 		return nil
 	}
-	c.staged = in
+	before := c.raft.PendingSnapshot()
 	c.raft.Step(m)
-	err := c.Process()
-	if c.staged != nil { // Raft did not need it
-		c.staged.Abort()
-		c.staged = nil
+	if after := c.raft.PendingSnapshot(); after == before || *after != meta {
+		in.Abort() // not needed, or not from a current leader
+	} else {
+		if c.staged != nil {
+			c.staged.Abort() // superseded before it could be installed
+		}
+		c.staged = in
 	}
-	return err
+	return c.Process()
 }
 
 // ReportSnapshot forwards the outcome of SendSnapshot.
@@ -247,21 +252,11 @@ func (c *Core) Process() error {
 
 func (c *Core) handle(rd raft.Ready) error {
 	c.send(rd.Messages)
-	if rd.Snapshot != nil {
-		if err := c.install(*rd.Snapshot); err != nil {
+	if rd.Save != nil {
+		if err := c.save(rd.Save); err != nil {
 			return err
 		}
 	}
-	if rd.SaveHard || len(rd.Entries) > 0 {
-		start := time.Now()
-		if err := c.log.Save(rd.Hard, rd.Entries); err != nil {
-			return err
-		}
-		if c.cfg.OnSave != nil {
-			c.cfg.OnSave(len(rd.Entries), time.Since(start))
-		}
-	}
-	c.send(rd.AfterSave)
 	for _, e := range rd.Committed {
 		res, err := c.sm.Apply(e)
 		if err != nil {
@@ -289,6 +284,37 @@ func (c *Core) handle(rd raft.Ready) error {
 		}
 	}
 	return nil
+}
+
+func (c *Core) save(s *raft.Save) error {
+	if s.Snapshot != nil { // rare, so simply done inline
+		if err := c.install(*s.Snapshot); err != nil {
+			return err
+		}
+	}
+	write := func() error {
+		start := time.Now()
+		err := c.log.Save(s.Hard, s.Entries)
+		if err == nil && c.cfg.OnSave != nil {
+			c.cfg.OnSave(len(s.Entries), time.Since(start))
+		}
+		return err
+	}
+	done := func(err error) {
+		c.saving = false
+		if err == nil {
+			c.send(c.raft.Saved(s))
+		} else if c.err == nil {
+			c.err = err
+		}
+	}
+	c.saving = true
+	if c.startSave != nil {
+		c.startSave(write, done)
+		return nil
+	}
+	done(write())
+	return c.err
 }
 
 func (c *Core) send(ms []raft.Message) {
@@ -342,7 +368,7 @@ func (c *Core) compact() error {
 		}
 		durable = c.db.Durable().Index
 	}
-	if applied < c.cfg.RetainEntries {
+	if applied < c.cfg.RetainEntries || c.saving {
 		return nil
 	}
 	target := min(durable, applied-c.cfg.RetainEntries)
@@ -357,6 +383,11 @@ func (c *Core) compact() error {
 
 // TransferLeadership asks another replica to take over, best effort.
 func (c *Core) TransferLeadership() { c.raft.TransferLeadership() }
+
+// SetAsyncSave makes the Core hand log writes to start, which must run save and
+// later call done with its result from the goroutine that owns the Core. At
+// most one save is outstanding.
+func (c *Core) SetAsyncSave(start func(save func() error, done func(error))) { c.startSave = start }
 
 // Status returns the Raft status.
 func (c *Core) Status() raft.Status { return c.raft.Status() }

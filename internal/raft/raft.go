@@ -99,9 +99,10 @@ type Raft struct {
 	heldReads []uint64      // waiting for the first commit of this term
 	reads     []pendingRead // waiting for a quorum to confirm leadership
 
-	saved    HardState // last returned by Ready
-	msgs     []Message // may be sent before persisting
-	after    []Message // must be sent after persisting
+	saved    HardState // durable
+	saving   bool      // a Save is in progress
+	msgs     []Message // may be sent at once
+	after    []Message // depend on state that may not be durable yet
 	readyRds []ReadState
 	restored *SnapshotMeta
 }
@@ -117,24 +118,24 @@ type ReadState struct {
 	OK    bool
 }
 
-// Ready is a batch of work for the caller, to be done in this order:
-//
-//  1. send Messages (they do not depend on anything unsaved);
-//  2. install Snapshot, if set;
-//  3. durably save Hard and Entries;
-//  4. send AfterSave;
-//  5. apply Committed;
-//  6. answer Reads;
-//  7. call Advance.
+// Ready is a batch of work for the caller, to be done in this order: send
+// Messages, start Save if set, apply Committed, answer Reads, call Advance.
 type Ready struct {
 	Messages  []Message
-	Snapshot  *SnapshotMeta
-	Hard      HardState
-	SaveHard  bool
-	Entries   []Entry
-	AfterSave []Message
+	Save      *Save
 	Committed []Entry
 	Reads     []ReadState
+}
+
+// Save is state to make durable. It may complete later, while the node carries
+// on: the caller installs Snapshot if set, saves Hard and Entries, then calls
+// Saved and sends the messages it returns. No further Save is issued until
+// then; work arriving meanwhile accumulates into the next one.
+type Save struct {
+	Snapshot *SnapshotMeta // must be installed before Committed is applied
+	Hard     HardState
+	Entries  []Entry
+	after    []Message
 }
 
 // New restores a node from persisted state.
@@ -224,6 +225,9 @@ func (r *Raft) becomeFollower(term, lead uint64) {
 // anyone's term, so a node returning from a partition cannot depose a healthy
 // leader.
 func (r *Raft) campaign(pre, force bool) {
+	if r.restored != nil {
+		return // the state machine is still waiting for a snapshot
+	}
 	term := r.term + 1
 	typ := MsgVote
 	if pre {
@@ -452,7 +456,12 @@ func (r *Raft) Step(m Message) {
 			r.handleAppend(m)
 		case MsgHeartbeat:
 			r.log.commitTo(min(m.Commit, r.log.last()))
-			r.sendAfter(Message{Type: MsgHeartbeatResp, To: m.From, Term: r.term, ReadSeq: m.ReadSeq})
+			resp := Message{Type: MsgHeartbeatResp, To: m.From, Term: r.term, ReadSeq: m.ReadSeq}
+			if r.saved == (HardState{r.term, r.vote}) {
+				r.send(resp) // so that reads do not wait for unrelated log writes
+			} else {
+				r.sendAfter(resp)
+			}
 		case MsgSnap:
 			r.handleSnapshot(m)
 		}
@@ -685,26 +694,55 @@ func (r *Raft) Ready() (Ready, bool) {
 		}
 	}
 	hs := HardState{r.term, r.vote}
-	rd := Ready{Messages: r.msgs, AfterSave: r.after, Snapshot: r.restored, Reads: r.readyRds,
-		Hard: hs, SaveHard: hs != r.saved,
-		Entries:   r.log.slice(r.log.stable, r.log.last()),
-		Committed: r.log.slice(r.log.applied, r.log.committed)}
-	r.msgs, r.after, r.restored, r.readyRds = nil, nil, nil, nil
-	return rd, len(rd.Messages)+len(rd.AfterSave)+len(rd.Entries)+len(rd.Committed)+len(rd.Reads) > 0 || rd.SaveHard || rd.Snapshot != nil
+	unsaved := hs != r.saved || r.log.stable < r.log.last() || r.restored != nil
+	rd := Ready{Reads: r.readyRds}
+	switch {
+	case r.saving:
+	case unsaved:
+		rd.Save = &Save{Snapshot: r.restored, Hard: hs, Entries: r.log.slice(r.log.stable, r.log.last()), after: r.after}
+		r.saving, r.after, r.restored = true, nil, nil
+	default:
+		r.msgs = append(r.msgs, r.after...)
+		r.after = nil
+	}
+	if r.restored == nil {
+		// A committed entry is safe on a majority, so it can be applied even
+		// if this node's own copy is not durable yet.
+		rd.Committed = r.log.slice(r.log.applied, r.log.committed)
+	}
+	rd.Messages = r.msgs
+	r.msgs, r.readyRds = nil, nil
+	return rd, len(rd.Messages)+len(rd.Committed)+len(rd.Reads) > 0 || rd.Save != nil
 }
 
-// Advance records that the last Ready has been fully handled.
+// PendingSnapshot returns the snapshot Raft has accepted but not yet handed out
+// in a Save, or nil.
+func (r *Raft) PendingSnapshot() *SnapshotMeta { return r.restored }
+
+// Advance records that Committed has been applied.
 func (r *Raft) Advance(rd Ready) {
-	r.saved = rd.Hard
 	if n := len(rd.Committed); n > 0 {
 		r.log.applied = rd.Committed[n-1].Index
 	}
-	if n := len(rd.Entries); n > 0 {
-		r.log.stable = rd.Entries[n-1].Index
-		if r.role == Leader {
-			r.maybeCommit()
+}
+
+// Saved records that s is durable and returns messages that may now be sent.
+func (r *Raft) Saved(s *Save) []Message {
+	r.saving, r.saved = false, s.Hard
+	// The log may have changed while s was being written. Whatever no longer
+	// matches will be overwritten by the next Save.
+	for i := len(s.Entries) - 1; i >= 0; i-- {
+		if e := s.Entries[i]; r.log.matches(e.Index, e.Term) {
+			if e.Index > r.log.stable {
+				r.log.stable = e.Index
+				if r.role == Leader {
+					r.maybeCommit()
+				}
+			}
+			break
 		}
 	}
+	return s.after
 }
 
 // Compact drops log entries up to index, which must already be applied and

@@ -26,8 +26,6 @@ start_new() { # node count
     done
 }
 start_baseline() {
-    mkdir "$W/src" && git archive b609ec4 | tar x -C "$W/src"
-    (cd "$W/src" && go build -o "$W/old" ./cmd/server)
     local i j peers
     for i in 0 1 2; do
         peers=""
@@ -57,10 +55,23 @@ failover)
         sleep 1
     done
     ;;
+baseline)
+    # The original degrades as its log grows, so give every workload a fresh
+    # cluster and no preload. It acknowledges writes before replicating or
+    # storing them, so its write numbers are not for durable writes.
+    mkdir "$W/src" && git archive b609ec4 | tar x -C "$W/src"
+    (cd "$W/src" && go build -o "$W/old" ./cmd/server)
+    EXTRA="-legacy -keys 2000"
+    for args in "-clients 1" "-clients 16" "-clients 64" "-clients 256" "-clients 64 -reads 95" "-clients 64 -reads 50"; do
+        start_baseline
+        sleep 1
+        bench $args -name "$args"
+        kill -9 "${PIDS[@]}"; sleep .3; rm -rf "$W"/n?
+    done
+    ;;
 *)
-    case $MODE in new) start_new 3 ;; single) start_new 1; EP="127.0.0.1:${H[0]}" ;; baseline) start_baseline; EXTRA=-legacy ;; esac
-    KEYS=${KEYS:-100000}
-    [ "$MODE" = baseline ] && KEYS=${BASELINE_KEYS:-2000}
+    case $MODE in new) start_new 3 ;; single) start_new 1; EP="127.0.0.1:${H[0]}" ;; *) echo "unknown mode $MODE"; exit 2 ;; esac
+    KEYS=${KEYS:-20000}
     LOAD=(-load -keys "$KEYS")
     for c in 1 16 64 256; do
         bench ${LOAD[@]+"${LOAD[@]}"} -keys "$KEYS" -clients $c -name "write 128B"

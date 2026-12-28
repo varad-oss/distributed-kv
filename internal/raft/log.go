@@ -4,7 +4,7 @@ import "fmt"
 
 // raftLog is the in-memory log. Entries before offset have been compacted.
 //
-//	offset <= applied <= committed <= last,  stable <= last
+//	offset <= applied <= committed <= last,  offset <= stable <= last
 type raftLog struct {
 	offset     uint64 // index preceding entries[0]
 	offsetTerm uint64
@@ -105,7 +105,7 @@ func (l *raftLog) compact(i uint64) {
 	if i <= l.offset {
 		return
 	}
-	i = min(i, l.applied)
+	i = min(i, l.applied, l.stable)
 	t, ok := l.term(i)
 	if !ok || i <= l.offset {
 		return
