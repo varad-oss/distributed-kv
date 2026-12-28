@@ -263,9 +263,12 @@ func (w *world) kick(n *node) {
 	})
 }
 
+var errInjected = errors.New("injected I/O error")
+
 func (w *world) finish(n *node, err error) {
 	if err != nil {
-		if !n.armed {
+		// The fault may surface late, after a pause or once faults have ended.
+		if !n.armed && !errors.Is(err, errInjected) {
 			w.fail("node %d stopped: %v", n.id, err)
 			return
 		}
@@ -392,7 +395,7 @@ func (w *world) injectFault() {
 			w.rep.DiskFaults++
 			n.fs.Fault = func(string, string) error {
 				if left--; left < 0 {
-					return errors.New("injected I/O error")
+					return errInjected
 				}
 				return nil
 			}
