@@ -1,0 +1,154 @@
+package raft
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/varad/distributed-kv/internal/config"
+)
+
+type deadNet struct{}
+
+func (deadNet) SendAppendEntries(string, *AppendEntriesRequest) (*AppendEntriesResponse, error) {
+	return nil, errors.New("partitioned")
+}
+func (deadNet) SendRequestVote(string, *RequestVoteRequest) (*RequestVoteResponse, error) {
+	return nil, errors.New("partitioned")
+}
+func (deadNet) SendInstallSnapshot(string, *InstallSnapshotRequest) (*InstallSnapshotResponse, error) {
+	return nil, errors.New("partitioned")
+}
+
+type nopSM struct{ applied int }
+
+func (s *nopSM) Apply([]byte) ([]byte, error) { s.applied++; return nil, nil }
+func (s *nopSM) Snapshot() ([]byte, error)    { return nil, nil }
+func (s *nopSM) Restore([]byte) error         { return nil }
+
+func node(t *testing.T, dir string, peers ...string) (*RaftNode, *nopSM) {
+	cfg := config.DefaultConfig("n1", "", "")
+	cfg.DataDir = dir
+	for _, p := range peers {
+		cfg.Peers = append(cfg.Peers, config.NodeConfig{ID: p})
+	}
+	sm := &nopSM{}
+	rn, err := NewRaftNode(cfg, deadNet{}, sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn.electionTimer = time.NewTimer(time.Hour)
+	rn.heartbeatTimer = time.NewTimer(time.Hour)
+	return rn, sm
+}
+
+// R1: a leader that can reach nobody acknowledges writes.
+func TestRepro_R1_AckBeforeCommit(t *testing.T) {
+	rn, sm := node(t, t.TempDir(), "n2", "n3")
+	rn.becomeCandidate()
+	rn.becomeLeader()
+	ch := make(chan ApplyResult, 1)
+	rn.handlePropose(proposeTuple{command: []byte("x"), resp: ch})
+	if r := <-ch; r.Error == nil {
+		t.Fatalf("client got success; commitIndex=%d applied=%d, no peer reachable", rn.commitIndex, sm.applied)
+	}
+}
+
+// R2: the log is not persisted.
+func TestRepro_R2_LogNotPersisted(t *testing.T) {
+	dir := t.TempDir()
+	rn, _ := node(t, dir, "n2", "n3")
+	r := rn.handleAppendEntries(&AppendEntriesRequest{Term: 1, LeaderID: "n2", Entries: []LogEntry{{Term: 1, Index: 1, Command: []byte("x")}}, LeaderCommit: 1})
+	if !r.Success {
+		t.Fatal("append failed")
+	}
+	rn2, _ := node(t, dir, "n2", "n3")
+	if rn2.log.LastIndex() != 1 {
+		t.Fatalf("follower acked entry 1 but after restart lastIndex=%d", rn2.log.LastIndex())
+	}
+}
+
+// R3: votes granted in an earlier term are counted in the current one.
+func TestRepro_R3_StaleVoteCounted(t *testing.T) {
+	rn, _ := node(t, t.TempDir(), "n2", "n3")
+	rn.startElection() // term 1; n2's grant is delayed in the network
+	rn.startElection() // term 2
+	rn.handleRequestVoteResponse("n2", &RequestVoteResponse{Term: 1, VoteGranted: true}, nil)
+	if rn.state == Leader {
+		t.Fatalf("became leader of term %d using a vote cast in term 1", rn.currentTerm)
+	}
+}
+
+// R4: AppendEntries replies from an earlier leadership advance matchIndex.
+func TestRepro_R4_StaleAppendReplyCommits(t *testing.T) {
+	rn, _ := node(t, t.TempDir(), "n2", "n3")
+	rn.becomeCandidate()
+	rn.becomeLeader() // term 1
+	old := &AppendEntriesRequest{Term: 1, Entries: []LogEntry{{Term: 1, Index: 1}}}
+	rn.becomeFollower(2) // deposed; n2 truncates that entry under the term-2 leader
+	rn.becomeCandidate()
+	rn.becomeLeader() // term 3
+	rn.log.Append(LogEntry{Term: 3, Index: 1})
+	rn.handleAppendEntriesResponse("n2", old, &AppendEntriesResponse{Term: 1, Success: true}, nil)
+	if rn.commitIndex == 1 {
+		t.Fatal("committed a term-3 entry on the strength of a term-1 ack; n2 never stored it")
+	}
+}
+
+// R5: a candidate that sees the leader's heartbeat forgets its vote for the term.
+func TestRepro_R5_VoteForgottenInSameTerm(t *testing.T) {
+	rn, _ := node(t, t.TempDir(), "n2", "n3")
+	rn.becomeCandidate() // votes for itself in term 1
+	rn.handleAppendEntries(&AppendEntriesRequest{Term: 1, LeaderID: "n2"})
+	if r := rn.handleRequestVote(&RequestVoteRequest{Term: 1, CandidateID: "n3"}); r.VoteGranted {
+		t.Fatal("voted twice in term 1")
+	}
+}
+
+// R6: a single-node cluster never elects itself.
+func TestRepro_R6_SingleNodeNeverLeads(t *testing.T) {
+	rn, _ := node(t, t.TempDir())
+	rn.startElection()
+	if rn.state != Leader {
+		t.Fatal("single-node cluster cannot elect a leader")
+	}
+}
+// R7: followers do not know who the leader is.
+func TestRepro_R7_FollowerDoesNotKnowLeader(t *testing.T) {
+	rn, _ := node(t, t.TempDir(), "n2", "n3")
+	rn.handleAppendEntries(&AppendEntriesRequest{Term: 1, LeaderID: "n2"})
+	if rn.Leader() != "n2" {
+		t.Fatalf("after a heartbeat from n2, Leader()=%q", rn.Leader())
+	}
+}
+
+// R8: a leader cut off from every peer never steps down. The HTTP layer serves
+// GETs from local storage whenever IsLeader() is true, so its reads go stale.
+// Run with -race to also see the unsynchronised IsLeader()/run() accesses.
+func TestRepro_R8_IsolatedLeaderNeverStepsDown(t *testing.T) {
+	rn, _ := node(t, t.TempDir(), "n2", "n3")
+	rn.becomeCandidate()
+	rn.becomeLeader()
+	go rn.run()
+	defer rn.Stop()
+	time.Sleep(10 * rn.cfg.ElectionTimeoutMax)
+	if rn.IsLeader() {
+		t.Fatal("still leader after 10 election timeouts with no contact")
+	}
+}
+
+// R9: accessors read raft state without synchronisation (run with -race).
+func TestRepro_R9_RacyAccessors(t *testing.T) {
+	rn, _ := node(t, t.TempDir(), "n2", "n3")
+	go rn.run()
+	defer rn.Stop()
+	go func() {
+		for i := uint64(1); i < 50; i++ {
+			rn.HandleAppendEntries(&AppendEntriesRequest{Term: i, LeaderID: "n2"})
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		_ = rn.Term()
+		time.Sleep(50 * time.Microsecond)
+	}
+}
