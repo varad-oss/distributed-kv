@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No dependencies">
   <img src="https://img.shields.io/badge/consistency-linearizable-6f42c1" alt="Linearizable">
   <img src="https://img.shields.io/badge/mutations%20caught-33%2F33-success" alt="33 of 33 mutations caught">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT license"></a>
 </p>
 
 <p align="center">
@@ -217,3 +218,7 @@ Ideas drawn from the [Raft paper](https://raft.github.io/raft.pdf) and Diego Ong
 [etcd's Raft library](https://github.com/etcd-io/raft) (a consensus core without I/O),
 [LevelDB](https://github.com/google/leveldb) (leveled compaction), and
 [FoundationDB](https://apple.github.io/foundationdb/testing.html) (deterministic simulation).
+
+## License
+
+[MIT](LICENSE)
