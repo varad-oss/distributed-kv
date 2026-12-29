@@ -73,16 +73,15 @@ These are laptop numbers over loopback with a shared SSD. They show how the desi
 ## How it works
 
 ```mermaid
-flowchart LR
-  C[client] -->|HTTP| L[leader]
-  L -->|log entries| F1[follower]
-  L -->|log entries| F2[follower]
-  subgraph node[inside each node]
-    direction LR
-    R[Raft core] --> W[log, fsync]
-    R -->|committed| K[state machine] --> S[LSM engine]
-    W -. replay .-> S
+flowchart TB
+  C[client] -->|HTTP| R
+  subgraph L[leader]
+    R[Raft core] -->|every entry| W[(log, fsync)]
+    R -->|once a majority has it| K[state machine]
+    K --> S[(LSM engine)]
+    W -. replay after a crash .-> S
   end
+  R <-->|entries and acknowledgements| F[two followers, built the same way]
 ```
 
 - **Raft as a pure function.** [`internal/raft`](internal/raft/raft.go) does no I/O and reads no clock: messages and
