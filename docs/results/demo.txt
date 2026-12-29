@@ -1,0 +1,22 @@
+# three nodes, every write on disk on a majority before it is acknowledged
+$ dkvctl put balance 100
+version 3
+$ dkvctl cas balance 3 75
+version 5
+
+# node 3 is the leader: kill it without warning
+$ kill -9 <node 3>
+
+# the next write waits for the election, then succeeds
+$ dkvctl put status working
+version 8
+(0.74 s)
+
+# node 1 leads now, and nothing was lost
+$ dkvctl get balance
+version 5
+75
+
+# node 3 restarts, catches up and serves reads itself
+$ curl localhost:8103/v1/kv/status
+working

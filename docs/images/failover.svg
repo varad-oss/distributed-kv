@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 538" width="720" height="538" role="img" aria-label="Output of scripts/demo.sh">
+<rect width="720" height="538" rx="10" fill="#0d1117"/><rect x=".5" y=".5" width="719" height="537" rx="9.5" fill="none" stroke="#30363d"/>
+<circle cx="24" cy="21" r="6" fill="#ff5f57"/><circle cx="44" cy="21" r="6" fill="#febc2e"/><circle cx="64" cy="21" r="6" fill="#28c840"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14">
+<text x="360" y="26" text-anchor="middle" fill="#8b949e" font-size="13">scripts/demo.sh</text>
+<text x="24" y="66" fill="#8b949e" xml:space="preserve"># three nodes, every write on disk on a majority before it is acknowledged</text>
+<text x="24" y="87" fill="#e6edf3" xml:space="preserve">$ dkvctl put balance 100</text>
+<text x="24" y="108" fill="#7ee787" xml:space="preserve">version 3</text>
+<text x="24" y="129" fill="#e6edf3" xml:space="preserve">$ dkvctl cas balance 3 75</text>
+<text x="24" y="150" fill="#7ee787" xml:space="preserve">version 5</text>
+<text x="24" y="192" fill="#8b949e" xml:space="preserve"># node 3 is the leader: kill it without warning</text>
+<text x="24" y="213" fill="#ff7b72" xml:space="preserve">$ kill -9 &lt;node 3&gt;</text>
+<text x="24" y="255" fill="#8b949e" xml:space="preserve"># the next write waits for the election, then succeeds</text>
+<text x="24" y="276" fill="#e6edf3" xml:space="preserve">$ dkvctl put status working</text>
+<text x="24" y="297" fill="#7ee787" xml:space="preserve">version 8</text>
+<text x="24" y="318" fill="#e3b341" xml:space="preserve">(0.74 s)</text>
+<text x="24" y="360" fill="#8b949e" xml:space="preserve"># node 1 leads now, and nothing was lost</text>
+<text x="24" y="381" fill="#e6edf3" xml:space="preserve">$ dkvctl get balance</text>
+<text x="24" y="402" fill="#7ee787" xml:space="preserve">version 5</text>
+<text x="24" y="423" fill="#7ee787" xml:space="preserve">75</text>
+<text x="24" y="465" fill="#8b949e" xml:space="preserve"># node 3 restarts, catches up and serves reads itself</text>
+<text x="24" y="486" fill="#e6edf3" xml:space="preserve">$ curl localhost:8103/v1/kv/status</text>
+<text x="24" y="507" fill="#7ee787" xml:space="preserve">working</text>
+</g></svg>
